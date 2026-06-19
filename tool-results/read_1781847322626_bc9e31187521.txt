@@ -1,0 +1,1538 @@
+     1→import { NextRequest, NextResponse } from 'next/server';
+     2→import { RouletteEngine } from '@/lib/roulette/engine';
+     3→import { getDozen } from '@/lib/roulette/types';
+     4→import * as dbService from '@/lib/roulette/supabase-db-service';
+     5→import { ensureXGBoostRunning } from '@/lib/xgboost-lazy-start';
+     6→import {
+     7→  getCachedResultIfValid,
+     8→  startBackgroundPrecomputation,
+     9→  invalidateCache,
+    10→  getCacheStatus,
+    11→} from '@/lib/roulette/prediction-cache';
+    12→
+    13→// =============================================================================
+    14→// Supabase ONLY — No SQLite/Prisma. All data goes to Supabase PostgreSQL.
+    15→// =============================================================================
+    16→
+    17→// =============================================================================
+    18→// SINGLE SHARED ENGINE — All sessions share the same engine for data consistency
+    19→// =============================================================================
+    20→let sharedEngine: RouletteEngine | null = null;
+    21→let sharedEngineLoaded = false;
+    22→let sharedEngineSpinCount = 0;
+    23→let engineInitPromise: Promise<RouletteEngine> | null = null;
+    24→let lastLearningInsights: dbService.LearningInsight | null = null;
+    25→
+    26→async function getOrCreateEngine(_sessionId: string): Promise<RouletteEngine> {
+    27→  if (sharedEngine && sharedEngineLoaded) {
+    28→    return sharedEngine;
+    29→  }
+    30→
+    31→  if (engineInitPromise) {
+    32→    return engineInitPromise;
+    33→  }
+    34→
+    35→  engineInitPromise = (async () => {
+    36→    try {
+    37→      const engine = new RouletteEngine();
+    38→
+    39→      // ===== PRIORITY 1: Try to restore from serialized engine state =====
+    40→      // This preserves the full learning state (Markov chains, Bayesian priors,
+    41→      // pattern memory, adaptive learner, etc.) instead of replaying from scratch.
+    42→      try {
+    43→        const savedState = await dbService.loadEngineState();
+    44→        if (savedState && savedState.state) {
+    45→          engine.deserialize(savedState.state);
+    46→          sharedEngineSpinCount = savedState.spinCount || engine.getStats().totalSpins;
+    47→          console.log(`[RouletteAPI] Restored engine from serialized state (${sharedEngineSpinCount} spins, ${(savedState.state.length / 1024).toFixed(1)}KB)`);
+    48→
+    49→          // Check if there are NEW spins in Supabase since the last save
+    50→          const dbSpinCount = await dbService.getTotalSpinCount();
+    51→          if (dbSpinCount > sharedEngineSpinCount) {
+    52→            console.log(`[RouletteAPI] Found ${dbSpinCount - sharedEngineSpinCount} new spins since last save, replaying...`);
+    53→            const historicalSpins = await dbService.getRecentSpins(0);
+    54→            const chronological = [...historicalSpins].reverse();
+    55→            let newCount = 0;
+    56→            for (let i = sharedEngineSpinCount; i < chronological.length; i++) {
+    57→              engine.addSpin(chronological[i].number);
+    58→              newCount++;
+    59→            }
+    60→            sharedEngineSpinCount += newCount;
+    61→            console.log(`[RouletteAPI] Replayed ${newCount} new spins, total: ${sharedEngineSpinCount}`);
+    62→          }
+    63→
+    64→          sharedEngine = engine;
+    65→          sharedEngineLoaded = true;
+    66→          return engine;
+    67→        }
+    68→      } catch (stateError) {
+    69→        console.error('[RouletteAPI] Failed to load engine state, falling back to replay:', stateError);
+    70→      }
+    71→
+    72→      // ===== PRIORITY 2: Fallback — Replay all spins from Supabase =====
+    73→      try {
+    74→        const historicalSpins = await dbService.getRecentSpins(0);
+    75→        console.log(`[RouletteAPI] DB has ${historicalSpins.length} spins to replay into engine`);
+    76→        if (historicalSpins.length > 0) {
+    77→          const chronological = [...historicalSpins].reverse();
+    78→          let replayedCount = 0;
+    79→          for (const spin of chronological) {
+    80→            engine.addSpin(spin.number);
+    81→            replayedCount++;
+    82→          }
+    83→          sharedEngineSpinCount = replayedCount;
+    84→          console.log(`[RouletteAPI] Loaded ${replayedCount} historical spins into shared engine (replay)`);
+    85→        } else {
+    86→          sharedEngineSpinCount = 0;
+    87→        }
+    88→      } catch (error) {
+    89→        console.error('[RouletteAPI] Failed to load historical spins into shared engine:', error);
+    90→        sharedEngineSpinCount = 0;
+    91→      }
+    92→
+    93→      sharedEngine = engine;
+    94→      sharedEngineLoaded = true;
+    95→
+    96→      // Save engine state after first replay so next startup is instant
+    97→      try {
+    98→        const serialized = engine.serialize();
+    99→        await dbService.saveEngineState(serialized, sharedEngineSpinCount);
+   100→        console.log(`[RouletteAPI] Saved engine state after initial replay (${(serialized.length / 1024).toFixed(1)}KB)`);
+   101→      } catch { /* non-critical */ }
+   102→
+   103→      return engine;
+   104→    } finally {
+   105→      engineInitPromise = null;
+   106→    }
+   107→  })();
+   108→
+   109→  return engineInitPromise;
+   110→}
+   111→
+   112→/** Reload history from Supabase into the shared engine, replacing its state entirely */
+   113→async function reloadHistoryIntoEngine(_sessionId: string): Promise<{ replayedCount: number }> {
+   114→  // Try to restore from serialized state first
+   115→  try {
+   116→    const savedState = await dbService.loadEngineState();
+   117→    if (savedState && savedState.state) {
+   118→      const engine = new RouletteEngine();
+   119→      engine.deserialize(savedState.state);
+   120→      const spinCount = savedState.spinCount || engine.getStats().totalSpins;
+   121→
+   122→      // Check for new spins since last save
+   123→      const dbSpinCount = await dbService.getTotalSpinCount();
+   124→      if (dbSpinCount > spinCount) {
+   125→        const historicalSpins = await dbService.getRecentSpins(0);
+   126→        const chronological = [...historicalSpins].reverse();
+   127→        for (let i = spinCount; i < chronological.length; i++) {
+   128→          engine.addSpin(chronological[i].number);
+   129→        }
+   130→      }
+   131→
+   132→      sharedEngine = engine;
+   133→      sharedEngineLoaded = true;
+   134→      sharedEngineSpinCount = engine.getStats().totalSpins;
+   135→      console.log(`[RouletteAPI] Reloaded engine from serialized state (${sharedEngineSpinCount} spins)`);
+   136→      return { replayedCount: sharedEngineSpinCount };
+   137→    }
+   138→  } catch (stateError) {
+   139→    console.error('[RouletteAPI] Failed to load engine state for reload, falling back to replay:', stateError);
+   140→  }
+   141→
+   142→  // Fallback: Replay all spins from scratch
+   143→  const engine = new RouletteEngine();
+   144→  let replayedCount = 0;
+   145→  try {
+   146→    const historicalSpins = await dbService.getRecentSpins(0);
+   147→    console.log(`[RouletteAPI] Reload: DB has ${historicalSpins.length} spins`);
+   148→    if (historicalSpins.length > 0) {
+   149→      const chronological = [...historicalSpins].reverse();
+   150→      for (const spin of chronological) {
+   151→        try {
+   152→          engine.addSpin(spin.number);
+   153→          replayedCount++;
+   154→        } catch (spinError) {
+   155→          console.error(`[RouletteAPI] Failed to replay spin ${spin.number}:`, spinError);
+   156→        }
+   157→      }
+   158→    }
+   159→  } catch (error) {
+   160→    console.error('[RouletteAPI] Failed to reload historical spins:', error);
+   161→  }
+   162→
+   163→  sharedEngine = engine;
+   164→  sharedEngineLoaded = true;
+   165→  sharedEngineSpinCount = replayedCount;
+   166→  console.log(`[RouletteAPI] Reloaded ${replayedCount} historical spins into shared engine (replay fallback)`);
+   167→
+   168→  // Save engine state after replay
+   169→  try {
+   170→    const serialized = engine.serialize();
+   171→    await dbService.saveEngineState(serialized, replayedCount);
+   172→  } catch { /* non-critical */ }
+   173→
+   174→  return { replayedCount };
+   175→}
+   176→
+   177→/** Compute dozen distribution from spins */
+   178→function computeDozenDistribution(engine: RouletteEngine): Record<number, number> {
+   179→  const spins = engine.getRecentSpins(9999);
+   180→  const dist: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0 };
+   181→  for (const s of spins) {
+   182→    const d = getDozen(s.number);
+   183→    dist[d] = (dist[d] || 0) + 1;
+   184→  }
+   185→  return dist;
+   186→}
+   187→
+   188→/** Determine context for miss pattern tracking */
+   189→function getContextFromEngine(engine: RouletteEngine): {
+   190→  patternType: string;
+   191→  entropy: number;
+   192→  gapStatus: string;
+   193→  streakStatus: string;
+   194→  recentSequence: number[];
+   195→} {
+   196→  const stats = engine.getStats();
+   197→  const recentSpins = engine.getRecentSpins(10);
+   198→  const recentSequence = recentSpins.map(s => getDozen(s.number)).filter(d => d !== 0);
+   199→
+   200→  return {
+   201→    patternType: stats.entropy?.noiseLevel === 'low' ? 'strong-pattern' : 'weak-pattern',
+   202→    entropy: stats.entropy?.recentEntropy ?? 1.585,
+   203→    gapStatus: stats.anomaly?.isAnomaly ? 'critical' : 'normal',
+   204→    streakStatus: recentSequence.length >= 3 && new Set(recentSequence.slice(-3)).size === 1 ? 'hot' : 'none',
+   205→    recentSequence,
+   206→  };
+   207→}
+   208→
+   209→// =============================================================================
+   210→// XGBoost Integration — Call Python service
+   211→// =============================================================================
+   212→
+   213→interface XGBoostPrediction {
+   214→  predicted_dozens: number[];
+   215→  confidence: number;
+   216→  dozen_probabilities: Record<string, number>;
+   217→  model_version: string;
+   218→  source: string;
+   219→}
+   220→
+   221→// In-memory settings fallback (used when Supabase is not configured)
+   222→const memorySettings = new Map<string, string>();
+   223→
+   224→/** Get the XGBoost server URL from database settings, with auto-detection fallback */
+   225→async function getXGBoostServerUrl(): Promise<string | null> {
+   226→  try {
+   227→    // Try in-memory first
+   228→    const memUrl = memorySettings.get('xgboostServerUrl');
+   229→    if (memUrl) return memUrl.replace(/\/+$/, '');
+   230→    // Try database
+   231→    const url = await getSetting('xgboostServerUrl');
+   232→    if (url) {
+   233→      memorySettings.set('xgboostServerUrl', url);
+   234→      return url.replace(/\/+$/, '');
+   235→    }
+   236→    // Auto-detect: try localhost:3030
+   237→    try {
+   238→      const res = await fetch('http://localhost:3030/api/status', { signal: AbortSignal.timeout(2000) });
+   239→      if (res.ok) {
+   240→        const data = await res.json();
+   241→        if (data.status === 'ok') {
+   242→          memorySettings.set('xgboostServerUrl', 'http://localhost:3030');
+   243→          setSetting('xgboostServerUrl', 'http://localhost:3030').catch(() => {});
+   244→          return 'http://localhost:3030';
+   245→        }
+   246→      }
+   247→    } catch { /* not available */ }
+   248→    return null;
+   249→  } catch {
+   250→    return null;
+   251→  }
+   252→}
+   253→
+   254→/** Check if XGBoost is enabled in settings — auto-enables if service is running */
+   255→async function isXGBoostEnabled(): Promise<boolean> {
+   256→  try {
+   257→    // Try in-memory first
+   258→    const memValue = memorySettings.get('xgboostEnabled');
+   259→    if (memValue === 'true') return true;
+   260→    if (memValue === 'false') return false;
+   261→    // Try database
+   262→    const value = await getSetting('xgboostEnabled');
+   263→    if (value === 'true') {
+   264→      memorySettings.set('xgboostEnabled', 'true');
+   265→      return true;
+   266→    }
+   267→    // Auto-enable: if the setting is not explicitly 'false' and the service is running,
+   268→    // enable XGBoost integration automatically
+   269→    if (value === null || value === undefined) {
+   270→      // Check if the service is running on localhost:3030
+   271→      try {
+   272→        const res = await fetch('http://localhost:3030/api/status', { signal: AbortSignal.timeout(2000) });
+   273→        if (res.ok) {
+   274→          const data = await res.json();
+   275→          if (data.status === 'ok') {
+   276→            // Auto-enable and save the setting (in-memory + database)
+   277→            memorySettings.set('xgboostEnabled', 'true');
+   278→            memorySettings.set('xgboostServerUrl', 'http://localhost:3030');
+   279→            setSetting('xgboostEnabled', 'true').catch(() => {});
+   280→            setSetting('xgboostServerUrl', 'http://localhost:3030').catch(() => {});
+   281→            console.log('[XGBoost] Auto-enabled — service detected on localhost:3030');
+   282→            return true;
+   283→          }
+   284→        }
+   285→      } catch { /* service not running */ }
+   286→      return false;
+   287→    }
+   288→    return value === 'true';
+   289→  } catch {
+   290→    return false;
+   291→  }
+   292→}
+   293→
+   294→/** Call XGBoost service for prediction (with auto-start) */
+   295→async function getXGBoostPrediction(
+   296→  serverUrl: string,
+   297→  recentSpins: number[]
+   298→): Promise<XGBoostPrediction | null> {
+   299→  try {
+   300→    const baseUrl = serverUrl.replace(/\/+$/, '');
+   301→    const url = `${baseUrl}/api/predict`;
+   302→    const res = await fetch(url, {
+   303→      method: 'POST',
+   304→      headers: { 'Content-Type': 'application/json' },
+   305→      body: JSON.stringify({ recentSpins }),
+   306→      signal: AbortSignal.timeout(5000),
+   307→    });
+   308→    const data = await res.json();
+   309→    if (data.success) {
+   310→      return {
+   311→        predicted_dozens: data.predicted_dozens,
+   312→        confidence: data.confidence,
+   313→        dozen_probabilities: data.dozen_probabilities,
+   314→        model_version: data.model_version,
+   315→        source: data.source,
+   316→      };
+   317→    }
+   318→    return null;
+   319→  } catch (error) {
+   320→    console.log('[XGBoost] Prediction failed, attempting auto-start...');
+   321→    const started = await ensureXGBoostRunning();
+   322→    if (started) {
+   323→      try {
+   324→        const baseUrl = serverUrl.replace(/\/+$/, '');
+   325→        const url = `${baseUrl}/api/predict`;
+   326→        const res = await fetch(url, {
+   327→          method: 'POST',
+   328→          headers: { 'Content-Type': 'application/json' },
+   329→          body: JSON.stringify({ recentSpins }),
+   330→          signal: AbortSignal.timeout(5000),
+   331→        });
+   332→        const data = await res.json();
+   333→        if (data.success) {
+   334→          return {
+   335→            predicted_dozens: data.predicted_dozens,
+   336→            confidence: data.confidence,
+   337→            dozen_probabilities: data.dozen_probabilities,
+   338→            model_version: data.model_version,
+   339→            source: data.source,
+   340→          };
+   341→        }
+   342→      } catch { /* Still failed after auto-start */ }
+   343→    }
+   344→    console.error('XGBoost prediction error:', error);
+   345→    return null;
+   346→  }
+   347→}
+   348→
+   349→/** Train XGBoost model with historical data */
+   350→async function trainXGBoostModel(
+   351→  serverUrl: string,
+   352→  spins: { number: number; dozen: number }[]
+   353→): Promise<{ success: boolean; accuracy?: number; error?: string }> {
+   354→  try {
+   355→    const url = `${serverUrl.replace(/\/+$/, '')}/api/train`;
+   356→    const res = await fetch(url, {
+   357→      method: 'POST',
+   358→      headers: { 'Content-Type': 'application/json' },
+   359→      body: JSON.stringify({ spins }),
+   360→      signal: AbortSignal.timeout(300000),
+   361→    });
+   362→    const data = await res.json();
+   363→    return {
+   364→      success: data.success,
+   365→      accuracy: data.accuracy,
+   366→      error: data.error,
+   367→    };
+   368→  } catch (error) {
+   369→    console.error('XGBoost training error:', error);
+   370→    return { success: false, error: String(error) };
+   371→  }
+   372→}
+   373→
+   374→/** Get XGBoost service status (with auto-start) */
+   375→async function getXGBoostStatus(serverUrl: string): Promise<Record<string, unknown> | null> {
+   376→  try {
+   377→    const url = `${serverUrl.replace(/\/+$/, '')}/api/status`;
+   378→    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+   379→    return await res.json();
+   380→  } catch {
+   381→    const started = await ensureXGBoostRunning();
+   382→    if (started) {
+   383→      try {
+   384→        const url = `${serverUrl.replace(/\/+$/, '')}/api/status`;
+   385→        const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+   386→        return await res.json();
+   387→      } catch {
+   388→        return null;
+   389→      }
+   390→    }
+   391→    return null;
+   392→  }
+   393→}
+   394→
+   395→/** Analyze misses using XGBoost service */
+   396→async function analyzeMissesWithXGBoost(
+   397→  serverUrl: string,
+   398→  spins: { number: number; dozen: number }[],
+   399→  predictions: Record<string, unknown>[]
+   400→): Promise<Record<string, unknown> | null> {
+   401→  try {
+   402→    const url = `${serverUrl.replace(/\/+$/, '')}/api/analyze-misses`;
+   403→    const res = await fetch(url, {
+   404→      method: 'POST',
+   405→      headers: { 'Content-Type': 'application/json' },
+   406→      body: JSON.stringify({ spins, predictions }),
+   407→      signal: AbortSignal.timeout(10000),
+   408→    });
+   409→    return await res.json();
+   410→  } catch {
+   411→    return null;
+   412→  }
+   413→}
+   414→
+   415→// =============================================================================
+   416→// Settings Helpers — Supabase ONLY
+   417→// =============================================================================
+   418→
+   419→async function getSetting(key: string): Promise<string | null> {
+   420→  try {
+   421→    const { data, error } = await dbService.getSetting(key);
+   422→    if (error || !data) return null;
+   423→    return data;
+   424→  } catch {
+   425→    return null;
+   426→  }
+   427→}
+   428→
+   429→async function setSetting(key: string, value: string): Promise<void> {
+   430→  try {
+   431→    await dbService.setSetting(key, value);
+   432→  } catch (error) {
+   433→    console.error('[Settings] Failed to save setting:', key, error);
+   434→  }
+   435→}
+   436→
+   437→// =============================================================================
+   438→// Background Processing — Per-spin training with all AI systems
+   439→// =============================================================================
+   440→// After each spin: save to Supabase → verify predictions → record miss patterns →
+   441→// generate learning insights → save new predictions → save pattern memory →
+   442→// auto-train XGBoost → pre-compute next 37 predictions
+   443→// =============================================================================
+   444→
+   445→async function performBackgroundSpinProcessing(
+   446→  engine: RouletteEngine,
+   447→  number: number,
+   448→  sessionId: string,
+   449→  engineAlreadyUpdated: boolean = false,
+   450→): Promise<void> {
+   451→  const bgStart = Date.now();
+   452→  try {
+   453→    // 0. If engine wasn't updated yet (cache-hit path), update it now
+   454→    if (!engineAlreadyUpdated) {
+   455→      engine.addSpin(number);
+   456→    }
+   457→
+   458→    // 0.5. Quick check: are Supabase tables available?
+   459→    const tablesReady = await dbService.areTablesAvailable();
+   460→
+   461→    // Even if Supabase is not available, we still process XGBoost learning
+   462→    // The XGBoost service has its own SQLite database for learning
+   463→    if (!tablesReady) {
+   464→      // Tables don't exist yet — skip Supabase DB operations
+   465→      // BUT still do XGBoost learning and pre-compute
+   466→      await performXGBoostProcessing(engine, number, sessionId);
+   467→      startBackgroundPrecomputation(engine);
+   468→      return;
+   469→    }
+   470→
+   471→    // 1. Save spin to Supabase (with one retry, no delay for speed)
+   472→    let spinId: string;
+   473→    try {
+   474→      spinId = await dbService.saveSpin(number, getDozen(number), sessionId);
+   475→    } catch (dbError) {
+   476→      // Retry once
+   477→      try {
+   478→        spinId = await dbService.saveSpin(number, getDozen(number), sessionId);
+   479→      } catch (retryError) {
+   480→        // DB not available — still pre-compute for next spin
+   481→        startBackgroundPrecomputation(engine);
+   482→        return;
+   483→      }
+   484→    }
+   485→
+   486→    // 2. Verify pending predictions
+   487→    const dozen = getDozen(number);
+   488→    const verificationResults = await dbService.verifyPendingPredictions(spinId, dozen);
+   489→
+   490→    // 3. Record miss patterns and system performance — LEARN FROM MISSES
+   491→    const currentContext = getContextFromEngine(engine);
+   492→    // Run verification results processing in parallel-ish with fire-and-forget
+   493→    for (const vr of verificationResults) {
+   494→      const contextKey = `${vr.patternType}:${currentContext.entropy < 1.0 ? 'low' : currentContext.entropy < 1.3 ? 'medium' : 'high'}:${currentContext.gapStatus}:${currentContext.streakStatus}`;
+   495→      dbService.recordSystemPerformance(vr.systemLabel, contextKey, vr.wasWin).catch(() => {});
+   496→      if (!vr.wasWin) {
+   497→        dbService.recordMissPattern(
+   498→          `${vr.patternType}:${vr.source}`,
+   499→          dozen,
+   500→          vr.predictedDozens,
+   501→          {
+   502→            entropy: currentContext.entropy,
+   503→            gapStatus: currentContext.gapStatus,
+   504→            streakStatus: currentContext.streakStatus,
+   505→            patternType: vr.patternType,
+   506→          },
+   507→          currentContext.recentSequence,
+   508→          determineMissType(vr, currentContext),
+   509→          computeMissSeverity(vr.confidence)
+   510→        ).catch(() => {});
+   511→      }
+   512→    }
+   513→
+   514→    // 4. Get learning insights and apply to engine — AVOID FUTURE MISSES
+   515→    // FIXED: Compute learning insights on EVERY spin (was every 3rd) for better miss avoidance
+   516→    const statsForInsights = engine.getStats();
+   517→    if (statsForInsights.totalSpins >= 3) { // Need at least 3 spins for meaningful insights
+   518→      try {
+   519→        const learningInsights = await dbService.generateLearningInsights(currentContext);
+   520→        if (learningInsights.dozenBlacklist.length > 0 || learningInsights.dozenBoost.length > 0) {
+   521→          for (const blacklistedDozen of learningInsights.dozenBlacklist) {
+   522→            engine.applyDozenPenalty(blacklistedDozen);
+   523→          }
+   524→          for (const boostedDozen of learningInsights.dozenBoost) {
+   525→            engine.applyDozenBoost(boostedDozen);
+   526→          }
+   527→        }
+   528→        // Store learning insights for frontend display
+   529→        lastLearningInsights = learningInsights;
+   530→      } catch { /* learning insights are optional */ }
+   531→    }
+   532→
+   533→    // 5. Save prediction to Supabase (fire-and-forget for speed)
+   534→    const currentPred = engine.getCurrentPrediction();
+   535→    if (currentPred) {
+   536→      const predictionPromises: Promise<string>[] = [];
+   537→      if (currentPred.combined?.dozens) {
+   538→        predictionPromises.push(
+   539→          dbService.savePrediction(
+   540→            spinId, currentPred.combined.dozens, currentPred.patternType || 'unknown',
+   541→            currentPred.combined.confidence || 0.5, currentPred.combined.source || 'combined', 'combined'
+   542→          )
+   543→        );
+   544→      }
+   545→      if (currentPred.system1?.dozens) {
+   546→        predictionPromises.push(dbService.savePrediction(spinId, currentPred.system1.dozens, currentPred.system1.patternType, currentPred.system1.confidence, currentPred.system1.source || 'system1', 'system1'));
+   547→      }
+   548→      if (currentPred.system2?.dozens) {
+   549→        predictionPromises.push(dbService.savePrediction(spinId, currentPred.system2.dozens, currentPred.system2.patternType, currentPred.system2.confidence, currentPred.system2.source || 'system2', 'system2'));
+   550→      }
+   551→      if (currentPred.system3?.dozens) {
+   552→        predictionPromises.push(dbService.savePrediction(spinId, currentPred.system3.dozens, currentPred.system3.patternType, currentPred.system3.confidence, currentPred.system3.source || 'system3', 'system3'));
+   553→      }
+   554→      // Fire-and-forget — don't wait for prediction saves
+   555→      Promise.all(predictionPromises).catch(() => {});
+   556→    }
+   557→
+   558→    // 6. Save pattern memory (every 2 spins — was every 5, increased for better miss tracking)
+   559→    if (statsForInsights.totalSpins % 2 === 0) {
+   560→      const patternMemory = engine.getPatternMemory();
+   561→      if (patternMemory && patternMemory.length > 0) {
+   562→        dbService.bulkSavePatternMemory(patternMemory).catch(() => {});
+   563→      }
+   564→    }
+   565→
+   566→    // 6.5. Save prediction history entry to Supabase for consistent display across refreshes
+   567→    // Get the LAST history entry (just created by this spin)
+   568→    const engineHistory = engine.getHistory();
+   569→    if (engineHistory.length > 0) {
+   570→      const lastEntry = engineHistory[engineHistory.length - 1];
+   571→      const prevPredDozens = engine.getPrevPredictionDozens();
+   572→      dbService.savePredictionHistoryEntry({
+   573→        uniqueId: lastEntry.uniqueId,
+   574→        result: lastEntry.result,
+   575→        triggerNumber: lastEntry.triggerNumber,
+   576→        totalNumber: lastEntry.totalNumber,
+   577→        isWin: lastEntry.isWin,
+   578→        explanation: lastEntry.explanation,
+   579→        system1Result: lastEntry.system1Result,
+   580→        system2Result: lastEntry.system2Result,
+   581→        system3Result: lastEntry.system3Result,
+   582→        combinedResult: lastEntry.combinedResult,
+   583→        patternType: lastEntry.patternType,
+   584→        system1Win: lastEntry.system1Win,
+   585→        system2Win: lastEntry.system2Win,
+   586→        system3Win: lastEntry.system3Win,
+   587→        combinedWin: lastEntry.combinedWin,
+   588→        predictedDozens: prevPredDozens.combined,
+   589→        actualDozen: getDozen(number),
+   590→        confidence: Number.isFinite(currentPred?.combined?.confidence as number)
+   591→          ? (currentPred!.combined!.confidence as number)
+   592→          : 0.5,
+   593→        source: lastEntry.combinedSource || (currentPred?.combined?.source ?? ''),
+   594→        score: lastEntry.score,
+   595→        scoreDelta: lastEntry.scoreDelta,
+   596→      }, sessionId).catch((e) => {
+   597→        console.error('[Supabase] savePredictionHistoryEntry FAILED:', e.message || e);
+   598→      });
+   599→    }
+   600→
+   601→    // 6.6. Save serialized engine state every 5 spins (for accurate reload on restart)
+   602→    if (statsForInsights.totalSpins % 5 === 0) {
+   603→      try {
+   604→        const serialized = engine.serialize();
+   605→        dbService.saveEngineState(serialized, statsForInsights.totalSpins).catch(() => {});
+   606→      } catch { /* non-critical */ }
+   607→    }
+   608→
+   609→    // 7. XGBoost Processing — auto-train, record outcome, get prediction
+   610→    await performXGBoostProcessing(engine, number, sessionId, statsForInsights.totalSpins);
+   611→
+   612→    // 8. PRE-COMPUTE NEXT 37 PREDICTIONS — instant response for next spin
+   613→    startBackgroundPrecomputation(engine);
+   614→
+   615→    const bgTime = Date.now() - bgStart;
+   616→    console.log(`[BG] Spin ${number} processed in ${bgTime}ms`);
+   617→  } catch (error) {
+   618→    console.error('[BG] Background processing error:', error);
+   619→    try {
+   620→      startBackgroundPrecomputation(engine);
+   621→    } catch { /* ignore */ }
+   622→  }
+   623→}
+   624→
+   625→/**
+   626→ * XGBoost Processing — handles all XGBoost-related background work:
+   627→ * 1. Auto-train the XGBoost model every spin (after 5 initial spins)
+   628→ * 2. Record WIN/MISS outcome to XGBoost learning DB (learn from every spin)
+   629→ * 3. Get XGBoost prediction for next spin and feed it into the engine
+   630→ *
+   631→ * This function works EVEN WITHOUT Supabase — the XGBoost service has its own
+   632→ * SQLite database for persistent learning.
+   633→ */
+   634→async function performXGBoostProcessing(
+   635→  engine: RouletteEngine,
+   636→  number: number,
+   637→  sessionId: string,
+   638→  totalSpins?: number,
+   639→): Promise<void> {
+   640→  try {
+   641→    const xgboostUrl = await getXGBoostServerUrl();
+   642→    const xgboostEnabled = await isXGBoostEnabled();
+   643→    if (!xgboostEnabled || !xgboostUrl) return;
+   644→
+   645→    const spinCount = totalSpins ?? engine.getStats().totalSpins;
+   646→
+   647→    // 1. AUTO-TRAIN XGBoost model every spin (after 5 initial spins)
+   648→    if (spinCount >= 5) {
+   649→      const useFullDataset = spinCount % 50 === 0;
+   650→      const trainingPromise = useFullDataset
+   651→        ? dbService.getAllSpins().catch(() => [])
+   652→        : dbService.getRecentSpins(Math.min(100, spinCount)).catch(() => []);
+   653→      trainingPromise.then(trainingSpins => {
+   654→        if (trainingSpins && trainingSpins.length >= 5) {
+   655→          trainXGBoostModel(xgboostUrl, trainingSpins).catch(() => {});
+   656→        }
+   657→      }).catch(() => {});
+   658→    }
+   659→
+   660→    // 2. AUTO-RECORD WIN/MISS TO XGBOOST LEARNING DB — learn from every spin
+   661→    // This feeds every spin's result to the XGBoost service so it learns
+   662→    // from WINs and MISSes and avoids repeating the same mistakes
+   663→    try {
+   664→      const history = engine.getHistory();
+   665→      if (history.length > 0) {
+   666→        const lastEntry = history[history.length - 1];
+   667→        const prevPredDozens = engine.getPrevPredictionDozens();
+   668→        // Call the dedicated /api/record-outcome endpoint for efficient per-spin learning
+   669→        // AWAIT the fetch so we can log success/failure accurately (was fire-and-forget before)
+   670→        const recordResp = await fetch(`${xgboostUrl.replace(/\/+$/, '')}/api/record-outcome`, {
+   671→          method: 'POST',
+   672→          headers: { 'Content-Type': 'application/json' },
+   673→          body: JSON.stringify({
+   674→            predictedDozens: prevPredDozens.combined,
+   675→            actualDozen: getDozen(number),
+   676→            wasWin: lastEntry.isWin,
+   677→            confidence: lastEntry.hitExcludedNumber ? 0.3 : 0.7,
+   678→            patternType: lastEntry.patternType,
+   679→            source: lastEntry.combinedSource || 'combined',
+   680→            sessionId,
+   681→            hitExcludedNumber: lastEntry.hitExcludedNumber,
+   682→            excludeNumbers: lastEntry.excludeNumbers,
+   683→          }),
+   684→          signal: AbortSignal.timeout(8000),
+   685→        }).catch((e) => {
+   686→          console.error(`[XGBoost] record-outcome FAILED for spin ${number}:`, e.message || e);
+   687→          return null;
+   688→        });
+   689→        if (recordResp && recordResp.ok) {
+   690→          const rd = await recordResp.json().catch(() => ({}));
+   691→          console.log(`[XGBoost] Recorded outcome: ${lastEntry.isWin ? 'WIN' : 'MISS'} for spin ${number} → db_type=${rd.db_type || '?'}, consecutive_misses=${rd.consecutive_misses ?? '?'}`);
+   692→        } else if (recordResp) {
+   693→          console.error(`[XGBoost] record-outcome HTTP ${recordResp.status} for spin ${number}`);
+   694→        }
+   695→      }
+   696→    } catch (e) { console.error('[XGBoost] record-outcome error:', e); }
+   697→
+   698→    // 3. GET XGBOOST PREDICTION FOR NEXT SPIN — feed into engine for next prediction
+   699→    // The XGBoost prediction will be used as an additional signal in the
+   700→    // engine's combined prediction for the NEXT spin
+   701→    try {
+   702→      const recentSpinsForXgb = engine.getRecentSpins(20).map(s => s.number);
+   703→      if (recentSpinsForXgb.length >= 5) {
+   704→        const xgbPred = await getXGBoostPrediction(xgboostUrl, recentSpinsForXgb);
+   705→        if (xgbPred && xgbPred.predicted_dozens.length === 2) {
+   706→          // Store XGBoost prediction in engine for use in next prediction
+   707→          engine.setExternalPrediction('xgboost', {
+   708→            dozens: xgbPred.predicted_dozens,
+   709→            confidence: xgbPred.confidence,
+   710→            source: 'XGBoost',
+   711→          });
+   712→          // Also get ensemble prediction (XGBoost + statistical methods)
+   713→          try {
+   714→            const ensembleRes = await fetch(`${xgboostUrl.replace(/\/+$/, '')}/api/predict-ensemble`, {
+   715→              method: 'POST',
+   716→              headers: { 'Content-Type': 'application/json' },
+   717→              body: JSON.stringify({ recentSpins: recentSpinsForXgb }),
+   718→              signal: AbortSignal.timeout(5000),
+   719→            });
+   720→            const ensembleData = await ensembleRes.json();
+   721→            if (ensembleData.success && ensembleData.predicted_dozens?.length === 2) {
+   722→              engine.setExternalPrediction('xgboost-ensemble', {
+   723→                dozens: ensembleData.predicted_dozens,
+   724→                confidence: ensembleData.confidence,
+   725→                source: 'XGBoost-Ensemble',
+   726→              });
+   727→            }
+   728→          } catch { /* ensemble optional */ }
+   729→        }
+   730→      }
+   731→    } catch { /* XGBoost prediction optional */ }
+   732→  } catch { /* XGBoost processing is optional */ }
+   733→}
+   734→
+   735→// =============================================================================
+   736→// API Route Handler
+   737→// =============================================================================
+   738→
+   739→export async function POST(request: NextRequest) {
+   740→  try {
+   741→    const body = await request.json();
+   742→    const { action, number, numbers, sessionId } = body;
+   743→
+   744→    const sid = sessionId || 'default';
+   745→    const engine = await getOrCreateEngine(sid);
+   746→
+   747→    switch (action) {
+   748→      case 'addSpin': {
+   749→        if (typeof number !== 'number' || number < 0 || number > 36) {
+   750→          return NextResponse.json({ error: 'Invalid number. Must be 0-36.' }, { status: 400 });
+   751→        }
+   752→
+   753→        const addSpinStart = Date.now();
+   754→        const currentEngineSpinCount = engine.getStats().totalSpins;
+   755→
+   756→        // Check pre-computation cache for instant response
+   757→        const cached = getCachedResultIfValid(number, currentEngineSpinCount);
+   758→
+   759→        if (cached) {
+   760→          // CACHE HIT — Use cached prediction
+   761→          console.log(`[Cache HIT] Number ${number} → using cached prediction`);
+   762→
+   763→          const result = engine.addSpin(number);
+   764→          const recentSpins = engine.getRecentSpins(20);
+   765→          const stats = engine.getStats();
+   766→          const dozenDist = computeDozenDistribution(engine);
+   767→          const history = engine.getHistory();
+   768→          const engineTime = Date.now() - addSpinStart;
+   769→
+   770→          // CRITICAL FIX: Always use REAL ENGINE results for prediction, previousResult,
+   771→          // and prevPredictionDozens. The cache clone may produce different predictions
+   772→          // because its lastPrediction was previously null during deserialization,
+   773→          // causing it to skip P1 evaluation and generate stale P2 predictions.
+   774→          // This was the root cause of WIN/MISS inversion — the user saw the clone's
+   775→          // prediction, but the engine tracked its own (different) prediction.
+   776→          const response = NextResponse.json({
+   777→            success: true,
+   778→            prediction: result.prediction,
+   779→            previousResult: result.previousResult
+   780→              ? { ...result.previousResult, previousNumber: number }
+   781→              : null,
+   782→            /** P1 per-system dozens — for accurate frontend WIN/MISS tracking */
+   783→            prevPredictionDozens: result.prevPredictionDozens,
+   784→            /** 6 numbers to exclude from predicted dozens (least likely to hit) */
+   785→            excludeNumbers: result.excludeNumbers,
+   786→            spins: recentSpins,
+   787→            totalSpins: stats.totalSpins,
+   788→            score: result.stats.score,
+   789→            stats,
+   790→            dozenDistribution: dozenDist,
+   791→            recentWinRate: stats.winRate,
+   792→            history,
+   793→            metaInfo: result.prediction?.metaInfo || null,
+   794→            historicalSpinsLoaded: sharedEngineSpinCount || 0,
+   795→            autoTrainStatus: {
+   796→              lastPredictionVerified: true,
+   797→              winsThisVerification: 0,
+   798→              missesThisVerification: 0,
+   799→              patternMemorySaved: true,
+   800→              totalSpinsInEngine: stats.totalSpins,
+   801→              xgboostAutoTrained: false,
+   802→              consecutiveMisses: engine.getConsecutiveMisses(),
+   803→              recoveryMode: engine.isInRecoveryMode(),
+   804→            },
+   805→            learningInsights: lastLearningInsights,
+   806→            _engineTimeMs: engineTime,
+   807→            _fromCache: true,
+   808→          });
+   809→
+   810→          // Background: DB work + pre-compute next 37
+   811→          setImmediate(async () => {
+   812→            try {
+   813→              await performBackgroundSpinProcessing(engine, number, sid, true);
+   814→            } catch (bgError) {
+   815→              console.error('[RouletteAPI] Background processing error (cached):', bgError);
+   816→            }
+   817→          });
+   818→
+   819→          return response;
+   820→        }
+   821→
+   822→        // CACHE MISS — Compute normally
+   823→        console.log(`[Cache MISS] Number ${number} → computing prediction normally`);
+   824→
+   825→        const result = engine.addSpin(number);
+   826→        const recentSpins = engine.getRecentSpins(20);
+   827→        const stats = engine.getStats();
+   828→        const dozenDist = computeDozenDistribution(engine);
+   829→        const history = engine.getHistory();
+   830→        const engineTime = Date.now() - addSpinStart;
+   831→
+   832→        const response = NextResponse.json({
+   833→          success: true,
+   834→          prediction: result.prediction,
+   835→          previousResult: result.previousResult
+   836→            ? { ...result.previousResult, previousNumber: number }
+   837→            : null,
+   838→          /** P1 per-system dozens — for accurate frontend WIN/MISS tracking */
+   839→          prevPredictionDozens: result.prevPredictionDozens,
+   840→          /** 6 numbers to exclude from predicted dozens (least likely to hit) */
+   841→          excludeNumbers: result.excludeNumbers,
+   842→          spins: recentSpins,
+   843→          totalSpins: stats.totalSpins,
+   844→          score: result.stats.score,
+   845→          stats,
+   846→          dozenDistribution: dozenDist,
+   847→          recentWinRate: stats.winRate,
+   848→          history,
+   849→          metaInfo: result.prediction?.metaInfo || null,
+   850→          historicalSpinsLoaded: sharedEngineSpinCount || 0,
+   851→          autoTrainStatus: {
+   852→            lastPredictionVerified: true,
+   853→            winsThisVerification: 0,
+   854→            missesThisVerification: 0,
+   855→            patternMemorySaved: true,
+   856→            totalSpinsInEngine: stats.totalSpins,
+   857→            xgboostAutoTrained: false,
+   858→            consecutiveMisses: engine.getConsecutiveMisses(),
+   859→            recoveryMode: engine.isInRecoveryMode(),
+   860→          },
+   861→          learningInsights: lastLearningInsights,
+   862→          _engineTimeMs: engineTime,
+   863→          _fromCache: false,
+   864→        });
+   865→
+   866→        // Background: DB work + pre-compute next 37
+   867→        setImmediate(async () => {
+   868→          try {
+   869→            await performBackgroundSpinProcessing(engine, number, sid, true);
+   870→          } catch (bgError) {
+   871→            console.error('[RouletteAPI] Background processing error:', bgError);
+   872→          }
+   873→        });
+   874→
+   875→        return response;
+   876→      }
+   877→
+   878→      case 'addBulkSpins': {
+   879→        if (!Array.isArray(numbers) || numbers.length === 0) {
+   880→          return NextResponse.json({ error: 'Invalid numbers array.' }, { status: 400 });
+   881→        }
+   882→
+   883→        invalidateCache();
+   884→
+   885→        // FAST PATH: Add all spins to engine first (instant computation)
+   886→        let lastResult: Awaited<ReturnType<typeof engine.addSpin>> | null = null;
+   887→        const validNumbers: number[] = [];
+   888→
+   889→        for (const num of numbers) {
+   890→          if (typeof num === 'number' && num >= 0 && num <= 36) {
+   891→            const result = engine.addSpin(num);
+   892→            lastResult = result;
+   893→            validNumbers.push(num);
+   894→          }
+   895→        }
+   896→
+   897→        // Build response IMMEDIATELY — no DB calls blocking
+   898→        const recentSpins = engine.getRecentSpins(20);
+   899→        const stats = engine.getStats();
+   900→        const dozenDist = computeDozenDistribution(engine);
+   901→
+   902→        const response = NextResponse.json({
+   903→          success: true,
+   904→          prediction: lastResult?.prediction || null,
+   905→          previousResult: lastResult?.previousResult ? { ...lastResult.previousResult, previousNumber: numbers[numbers.length - 1] } : null,
+   906→          /** BUG FIX: P1 per-system dozens — for accurate frontend WIN/MISS tracking */
+   907→          prevPredictionDozens: lastResult?.prevPredictionDozens || null,
+   908→          spins: recentSpins,
+   909→          totalSpins: stats.totalSpins,
+   910→          score: lastResult?.stats.score ?? 0,
+   911→          stats,
+   912→          dozenDistribution: dozenDist,
+   913→          recentWinRate: stats.winRate,
+   914→          history: engine.getHistory(),
+   915→          metaInfo: lastResult?.prediction?.metaInfo || null,
+   916→          historicalSpinsLoaded: sharedEngineSpinCount || 0,
+   917→          persistentStats: {
+   918→            totalSpins: stats.totalSpins, totalPredictions: 0, totalWins: 0, totalMisses: 0,
+   919→            globalWinRate: stats.winRate, totalPatternsLearned: 0, totalMissPatterns: 0,
+   920→            bestSystem: 'combined', recentWinRate: stats.winRate,
+   921→          },
+   922→        });
+   923→
+   924→        // Background: Save all spins to Supabase + verify + learn + pre-compute
+   925→        setImmediate(async () => {
+   926→          for (const num of validNumbers) {
+   927→            try {
+   928→              await performBackgroundSpinProcessing(engine, num, sid, true);
+   929→            } catch (bgError) {
+   930→              console.error('[RouletteAPI] Bulk background processing error:', bgError);
+   931→            }
+   932→          }
+   933→          // Save pattern memory after all spins processed
+   934→          try {
+   935→            const patternMemory = engine.getPatternMemory();
+   936→            if (patternMemory && patternMemory.length > 0) {
+   937→              await dbService.bulkSavePatternMemory(patternMemory);
+   938→            }
+   939→          } catch { /* ignore */ }
+   940→        });
+   941→
+   942→        return response;
+   943→      }
+   944→
+   945→      case 'undo': {
+   946→        engine.undo();
+   947→        invalidateCache();
+   948→        const recentSpins = engine.getRecentSpins(20);
+   949→        const stats = engine.getStats();
+   950→
+   951→        setImmediate(() => {
+   952→          startBackgroundPrecomputation(engine);
+   953→        });
+   954→
+   955→        return NextResponse.json({
+   956→          success: true,
+   957→          spins: recentSpins,
+   958→          totalSpins: stats.totalSpins,
+   959→          stats,
+   960→          dozenDistribution: computeDozenDistribution(engine),
+   961→          history: engine.getHistory(),
+   962→          persistentStats: await dbService.getPersistentStats().catch(() => ({
+   963→            totalSpins: 0, totalPredictions: 0, totalWins: 0, totalMisses: 0,
+   964→            globalWinRate: 0, totalPatternsLearned: 0, totalMissPatterns: 0,
+   965→            bestSystem: 'combined', recentWinRate: 0,
+   966→          })),
+   967→        });
+   968→      }
+   969→
+   970→      case 'clear': {
+   971→        sharedEngine = null;
+   972→        sharedEngineLoaded = false;
+   973→        sharedEngineSpinCount = 0;
+   974→        invalidateCache();
+   975→        const freshEngine = await getOrCreateEngine(sid);
+   976→        const freshStats = freshEngine.getStats();
+   977→        return NextResponse.json({
+   978→          success: true,
+   979→          spins: [],
+   980→          totalSpins: 0,
+   981→          stats: freshStats,
+   982→          dozenDistribution: { 0: 0, 1: 0, 2: 0, 3: 0 },
+   983→          history: [],
+   984→          historicalSpinsLoaded: sharedEngineSpinCount || 0,
+   985→          persistentStats: await dbService.getPersistentStats().catch(() => ({
+   986→            totalSpins: 0, totalPredictions: 0, totalWins: 0, totalMisses: 0,
+   987→            globalWinRate: 0, totalPatternsLearned: 0, totalMissPatterns: 0,
+   988→            bestSystem: 'combined', recentWinRate: 0,
+   989→          })),
+   990→        });
+   991→      }
+   992→
+   993→      case 'getLearningInsights': {
+   994→        const currentContext = getContextFromEngine(engine);
+   995→        const insights = await dbService.generateLearningInsights(currentContext);
+   996→        const topMisses = await dbService.getTopMissPatterns(10);
+   997→        const persistentStats = await dbService.getPersistentStats();
+   998→
+   999→        return NextResponse.json({
+  1000→          success: true,
+  1001→          insights,
+  1002→          topMissPatterns: topMisses,
+  1003→          persistentStats,
+  1004→        });
+  1005→      }
+  1006→
+  1007→      case 'getState': {
+  1008→        const recentSpins = engine.getRecentSpins(20);
+  1009→        const stats = engine.getStats();
+  1010→        const lastPred = engine.getCurrentPrediction();
+  1011→
+  1012→        setImmediate(() => {
+  1013→          startBackgroundPrecomputation(engine);
+  1014→        });
+  1015→
+  1016→        return NextResponse.json({
+  1017→          success: true,
+  1018→          spins: recentSpins,
+  1019→          totalSpins: stats.totalSpins,
+  1020→          stats,
+  1021→          prediction: lastPred,
+  1022→          dozenDistribution: computeDozenDistribution(engine),
+  1023→          recentWinRate: stats.winRate,
+  1024→          history: engine.getHistory(),
+  1025→          metaInfo: lastPred?.metaInfo || null,
+  1026→          historicalSpinsLoaded: sharedEngineSpinCount || 0,
+  1027→          persistentStats: await dbService.getPersistentStats().catch(() => ({
+  1028→            totalSpins: 0, totalPredictions: 0, totalWins: 0, totalMisses: 0,
+  1029→            globalWinRate: 0, totalPatternsLearned: 0, totalMissPatterns: 0,
+  1030→            bestSystem: 'combined', recentWinRate: 0,
+  1031→          })),
+  1032→          learningInsights: lastLearningInsights,
+  1033→          autoTrainStatus: {
+  1034→            lastPredictionVerified: true,
+  1035→            winsThisVerification: 0,
+  1036→            missesThisVerification: 0,
+  1037→            patternMemorySaved: true,
+  1038→            totalSpinsInEngine: stats.totalSpins,
+  1039→            xgboostAutoTrained: false,
+  1040→            consecutiveMisses: engine.getConsecutiveMisses(),
+  1041→            recoveryMode: engine.isInRecoveryMode(),
+  1042→          },
+  1043→          cacheStatus: getCacheStatus(),
+  1044→        });
+  1045→      }
+  1046→
+  1047→      case 'loadHistory': {
+  1048→        try {
+  1049→          const { replayedCount } = await reloadHistoryIntoEngine(sid);
+  1050→          invalidateCache();
+  1051→          const reloadedEngine = sharedEngine!;
+  1052→          const recentSpins = reloadedEngine.getRecentSpins(20);
+  1053→          const stats = reloadedEngine.getStats();
+  1054→          const lastPred = reloadedEngine.getCurrentPrediction();
+  1055→
+  1056→          setImmediate(() => {
+  1057→            startBackgroundPrecomputation(reloadedEngine);
+  1058→          });
+  1059→
+  1060→          const pStats = await dbService.getPersistentStats().catch(() => ({
+  1061→            totalSpins: 0, totalPredictions: 0, totalWins: 0, totalMisses: 0,
+  1062→            globalWinRate: 0, totalPatternsLearned: 0, totalMissPatterns: 0,
+  1063→            bestSystem: 'combined', recentWinRate: 0,
+  1064→          }));
+  1065→
+  1066→          // CRITICAL FIX: Load PREDICTION HISTORY from Supabase instead of
+  1067→          // using the engine's recomputed history. When the engine replays spins,
+  1068→          // it starts with empty learning state, so predictions differ from what
+  1069→          // was shown live. Using stored history ensures consistency across refreshes.
+  1070→          let displayHistory = reloadedEngine.getHistory();
+  1071→          try {
+  1072→            const storedHistory = await dbService.loadPredictionHistory(sid, 500);
+  1073→            if (storedHistory.length > 0) {
+  1074→              // Use stored history — it reflects what was ACTUALLY shown to the user
+  1075→              displayHistory = storedHistory.map(entry => ({
+  1076→                uniqueId: entry.uniqueId,
+  1077→                result: entry.result,
+  1078→                triggerNumber: entry.triggerNumber,
+  1079→                totalNumber: entry.totalNumber,
+  1080→                isWin: entry.isWin,
+  1081→                explanation: entry.explanation,
+  1082→                system1Result: entry.system1Result,
+  1083→                system2Result: entry.system2Result,
+  1084→                system3Result: entry.system3Result,
+  1085→                combinedResult: entry.combinedResult,
+  1086→                patternType: entry.patternType as string,
+  1087→                system1Win: entry.system1Win,
+  1088→                system2Win: entry.system2Win,
+  1089→                system3Win: entry.system3Win,
+  1090→                combinedWin: entry.combinedWin,
+  1091→              }));
+  1092→              console.log(`[loadHistory] Using ${storedHistory.length} STORED history entries (consistent)`);
+  1093→            } else {
+  1094→              console.log(`[loadHistory] No stored history found, using engine recomputed history`);
+  1095→            }
+  1096→          } catch (historyError) {
+  1097→            console.error('[loadHistory] Failed to load stored history, falling back to engine:', historyError);
+  1098→          }
+  1099→
+  1100→          return NextResponse.json({
+  1101→            success: true,
+  1102→            replayedCount,
+  1103→            spinsLoaded: replayedCount,
+  1104→            spins: recentSpins,
+  1105→            totalSpins: stats.totalSpins,
+  1106→            stats,
+  1107→            prediction: lastPred,
+  1108→            dozenDistribution: computeDozenDistribution(reloadedEngine),
+  1109→            recentWinRate: stats.winRate,
+  1110→            history: displayHistory,
+  1111→            historicalSpinsLoaded: replayedCount,
+  1112→            persistentStats: pStats,
+  1113→            autoTrainStatus: {
+  1114→              lastPredictionVerified: true,
+  1115→              winsThisVerification: 0,
+  1116→              missesThisVerification: 0,
+  1117→              patternMemorySaved: true,
+  1118→              totalSpinsInEngine: stats.totalSpins,
+  1119→              xgboostAutoTrained: false,
+  1120→              consecutiveMisses: reloadedEngine.getConsecutiveMisses(),
+  1121→              recoveryMode: reloadedEngine.isInRecoveryMode(),
+  1122→            },
+  1123→          });
+  1124→        } catch (loadError) {
+  1125→          console.error('[RouletteAPI] loadHistory error:', loadError);
+  1126→          const engine = sharedEngine || await getOrCreateEngine(sid);
+  1127→          const recentSpins = engine.getRecentSpins(20);
+  1128→          const stats = engine.getStats();
+  1129→          const errorMsg = loadError instanceof Error ? loadError.message : String(loadError);
+  1130→          return NextResponse.json({
+  1131→            success: false,
+  1132→            error: errorMsg.includes('does not exist') || errorMsg.includes('schema cache')
+  1133→              ? 'Database tables not found. Click "Setup Database" to create them, or apply supabase-schema.sql in your Supabase Dashboard.'
+  1134→              : 'Failed to reload history from database.',
+  1135→            details: errorMsg,
+  1136→            replayedCount: 0,
+  1137→            spins: recentSpins,
+  1138→            totalSpins: stats.totalSpins,
+  1139→            stats,
+  1140→            prediction: engine.getCurrentPrediction(),
+  1141→            dozenDistribution: computeDozenDistribution(engine),
+  1142→            recentWinRate: stats.winRate,
+  1143→            history: engine.getHistory(),
+  1144→            historicalSpinsLoaded: sharedEngineSpinCount || 0,
+  1145→            persistentStats: await dbService.getPersistentStats().catch(() => ({
+  1146→              totalSpins: 0, totalPredictions: 0, totalWins: 0, totalMisses: 0,
+  1147→              globalWinRate: 0, totalPatternsLearned: 0, totalMissPatterns: 0,
+  1148→              bestSystem: 'combined', recentWinRate: 0,
+  1149→            })),
+  1150→          });
+  1151→        }
+  1152→      }
+  1153→
+  1154→      case 'verifyDatabase': {
+  1155→        try {
+  1156→          const totalSpinsInDB = await dbService.getTotalSpinCount();
+  1157→
+  1158→          let totalPredictions = 0;
+  1159→          let totalPatterns = 0;
+  1160→          let totalMissPatterns = 0;
+  1161→
+  1162→          try {
+  1163→            const stats = await dbService.getPersistentStats();
+  1164→            totalPredictions = stats.totalPredictions;
+  1165→            totalPatterns = stats.totalPatternsLearned;
+  1166→            totalMissPatterns = stats.totalMissPatterns;
+  1167→          } catch { /* ignore */ }
+  1168→
+  1169→          let dbAccessible = true;
+  1170→          let dbInfo = 'supabase';
+  1171→          try {
+  1172→            await dbService.getTotalSpinCount();
+  1173→          } catch (dbCheckError) {
+  1174→            dbAccessible = false;
+  1175→            dbInfo = 'database connection failed';
+  1176→          }
+  1177→
+  1178→          return NextResponse.json({
+  1179→            success: true,
+  1180→            health: {
+  1181→              dbAccessible,
+  1182→              dbInfo,
+  1183→              isVercel: false,
+  1184→              totalSpinsInDB,
+  1185→              totalPredictions,
+  1186→              totalPatterns,
+  1187→              totalMissPatterns,
+  1188→              status: dbAccessible && totalSpinsInDB >= 0 ? 'healthy' : 'unhealthy',
+  1189→            },
+  1190→          });
+  1191→        } catch (verifyError) {
+  1192→          console.error('[RouletteAPI] verifyDatabase error:', verifyError);
+  1193→          return NextResponse.json({
+  1194→            success: false,
+  1195→            error: 'Database verification failed.',
+  1196→            health: {
+  1197→              dbAccessible: false,
+  1198→              dbInfo: 'error',
+  1199→              isVercel: false,
+  1200→              totalSpinsInDB: 0,
+  1201→              totalPredictions: 0,
+  1202→              totalPatterns: 0,
+  1203→              totalMissPatterns: 0,
+  1204→              status: 'unhealthy',
+  1205→            },
+  1206→          });
+  1207→        }
+  1208→      }
+  1209→
+  1210→      case 'getDBSpinCount': {
+  1211→        try {
+  1212→          const count = await dbService.getTotalSpinCount();
+  1213→          return NextResponse.json({ success: true, totalSpinsInDB: count });
+  1214→        } catch {
+  1215→          return NextResponse.json({ success: false, totalSpinsInDB: 0, error: 'Database not accessible' });
+  1216→        }
+  1217→      }
+  1218→
+  1219→      case 'setupDatabase': {
+  1220→        try {
+  1221→          const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  1222→          const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  1223→
+  1224→          if (!supabaseUrl || !supabaseKey) {
+  1225→            return NextResponse.json({
+  1226→              success: false,
+  1227→              error: 'Supabase credentials not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in .env',
+  1228→            });
+  1229→          }
+  1230→
+  1231→          const missingTables: string[] = [];
+  1232→          const existingTables: string[] = [];
+  1233→
+  1234→          try {
+  1235→            const spinCount = await dbService.getTotalSpinCount();
+  1236→            existingTables.push('spins');
+  1237→            console.log(`[setupDatabase] spins table OK, count: ${spinCount}`);
+  1238→          } catch (err) {
+  1239→            const msg = err instanceof Error ? err.message : String(err);
+  1240→            if (msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('42P01')) {
+  1241→              missingTables.push('spins');
+  1242→            } else {
+  1243→              existingTables.push('spins');
+  1244→            }
+  1245→          }
+  1246→
+  1247→          if (missingTables.length === 0) {
+  1248→            // Reset tables-available cache so next BG processing picks up the tables
+  1249→            dbService.resetTablesCache();
+  1250→            return NextResponse.json({
+  1251→              success: true,
+  1252→              message: 'All database tables exist. Database is ready!',
+  1253→              existingTables,
+  1254→              missingTables: [],
+  1255→            });
+  1256→          }
+  1257→
+  1258→          return NextResponse.json({
+  1259→            success: false,
+  1260→            error: `${missingTables.length} tables are missing: ${missingTables.join(', ')}`,
+  1261→            existingTables,
+  1262→            missingTables,
+  1263→            hint: 'Go to your Supabase Dashboard > SQL Editor and paste the supabase-schema.sql to create the tables.',
+  1264→          });
+  1265→        } catch (setupError) {
+  1266→          const errMsg = setupError instanceof Error ? setupError.message : String(setupError);
+  1267→          return NextResponse.json({
+  1268→            success: false,
+  1269→            error: `Setup failed: ${errMsg}`,
+  1270→          });
+  1271→        }
+  1272→      }
+  1273→
+  1274→      case 'getSettings': {
+  1275→        const serverUrl = await getXGBoostServerUrl();
+  1276→        const enabled = await getSetting('xgboostEnabled');
+  1277→        const modelVersion = await getSetting('modelVersion');
+  1278→
+  1279→        let xgboostStatus = null;
+  1280→        if (serverUrl) {
+  1281→          xgboostStatus = await getXGBoostStatus(serverUrl);
+  1282→        }
+  1283→
+  1284→        return NextResponse.json({
+  1285→          success: true,
+  1286→          settings: {
+  1287→            xgboostServerUrl: serverUrl || '',
+  1288→            xgboostEnabled: enabled === 'true',
+  1289→            modelVersion: modelVersion || 'none',
+  1290→          },
+  1291→          xgboostStatus,
+  1292→        });
+  1293→      }
+  1294→
+  1295→      case 'saveSettings': {
+  1296→        const { xgboostServerUrl, xgboostEnabled } = body;
+  1297→        if (xgboostServerUrl !== undefined) {
+  1298→          const cleanUrl = String(xgboostServerUrl).replace(/\/+$/, '');
+  1299→          await setSetting('xgboostServerUrl', cleanUrl);
+  1300→          // CRITICAL: also update in-memory cache so the change takes effect
+  1301→          // immediately without requiring a server restart
+  1302→          memorySettings.set('xgboostServerUrl', cleanUrl);
+  1303→        }
+  1304→        if (xgboostEnabled !== undefined) {
+  1305→          await setSetting('xgboostEnabled', String(xgboostEnabled));
+  1306→          memorySettings.set('xgboostEnabled', String(xgboostEnabled));
+  1307→        }
+  1308→
+  1309→        let connectionStatus = null;
+  1310→        const url = xgboostServerUrl || await getSetting('xgboostServerUrl');
+  1311→        if (url) {
+  1312→          connectionStatus = await getXGBoostStatus(url);
+  1313→        }
+  1314→
+  1315→        return NextResponse.json({
+  1316→          success: true,
+  1317→          settings: {
+  1318→            xgboostServerUrl: xgboostServerUrl || await getSetting('xgboostServerUrl') || '',
+  1319→            xgboostEnabled: xgboostEnabled !== undefined ? xgboostEnabled : (await getSetting('xgboostEnabled')) === 'true',
+  1320→          },
+  1321→          connectionStatus,
+  1322→        });
+  1323→      }
+  1324→
+  1325→      case 'testXGBoostConnection': {
+  1326→        const testUrl = body.serverUrl || await getXGBoostServerUrl();
+  1327→        if (!testUrl) {
+  1328→          return NextResponse.json({
+  1329→            success: false,
+  1330→            error: 'No server URL configured',
+  1331→          });
+  1332→        }
+  1333→
+  1334→        const status = await getXGBoostStatus(testUrl);
+  1335→        return NextResponse.json({
+  1336→          success: !!status,
+  1337→          status,
+  1338→          serverUrl: testUrl,
+  1339→        });
+  1340→      }
+  1341→
+  1342→      case 'trainXGBoost': {
+  1343→        const xgboostUrl = await getXGBoostServerUrl();
+  1344→        if (!xgboostUrl) {
+  1345→          return NextResponse.json({
+  1346→            success: false,
+  1347→            error: 'XGBoost server URL not configured. Go to Settings and add the server URL.',
+  1348→          });
+  1349→        }
+  1350→
+  1351→        const requestedSpins = body.trainingSpins;
+  1352→        let allSpins: { number: number; dozen: number; createdAt: Date }[];
+  1353→        
+  1354→        if (requestedSpins === 0 || requestedSpins === undefined || requestedSpins === null) {
+  1355→          allSpins = await dbService.getAllSpins();
+  1356→        } else {
+  1357→          allSpins = await dbService.getRecentSpins(requestedSpins);
+  1358→        }
+  1359→        
+  1360→        if (allSpins.length < 20) {
+  1361→          return NextResponse.json({
+  1362→            success: false,
+  1363→            error: `Need at least 20 spins for training. Currently have ${allSpins.length}.`,
+  1364→          });
+  1365→        }
+  1366→
+  1367→        const trainResult = await trainXGBoostModel(xgboostUrl, allSpins);
+  1368→
+  1369→        if (trainResult.success) {
+  1370→          await setSetting('modelVersion', `xgb_trained_${Date.now()}`);
+  1371→        }
+  1372→
+  1373→        return NextResponse.json({
+  1374→          success: trainResult.success,
+  1375→          accuracy: trainResult.accuracy,
+  1376→          error: trainResult.error,
+  1377→          trainingSpins: allSpins.length,
+  1378→        });
+  1379→      }
+  1380→
+  1381→      case 'getXGBoostPrediction': {
+  1382→        const xgboostUrl = await getXGBoostServerUrl();
+  1383→        const xgboostEnabledFlag = await isXGBoostEnabled();
+  1384→        if (!xgboostUrl || !xgboostEnabledFlag) {
+  1385→          return NextResponse.json({
+  1386→            success: false,
+  1387→            error: 'XGBoost not configured or not enabled',
+  1388→          });
+  1389→        }
+  1390→
+  1391→        const recentSpinsList = engine.getRecentSpins(20).map(s => s.number);
+  1392→        const xgbPred = await getXGBoostPrediction(xgboostUrl, recentSpinsList);
+  1393→
+  1394→        return NextResponse.json({
+  1395→          success: !!xgbPred,
+  1396→          prediction: xgbPred,
+  1397→        });
+  1398→      }
+  1399→
+  1400→      case 'analyzeMissesXGBoost': {
+  1401→        const xgboostUrl = await getXGBoostServerUrl();
+  1402→        if (!xgboostUrl) {
+  1403→          return NextResponse.json({ success: false, error: 'XGBoost server URL not configured' });
+  1404→        }
+  1405→
+  1406→        const allSpins = await dbService.getAllSpins();
+  1407→        let recentPreds: { predictedDozens: string; wasWin: boolean | null; confidence: number; patternType: string }[] = [];
+  1408→        try {
+  1409→          const { getSupabaseClient } = await import('@/lib/roulette/supabase-db-service');
+  1410→          const sb = getSupabaseClient();
+  1411→          const { data } = await sb.from('predictions')
+  1412→            .select('predicted_dozens, was_win, confidence, pattern_type')
+  1413→            .not('was_win', 'is', null)
+  1414→            .order('created_at', { ascending: false })
+  1415→            .limit(100);
+  1416→          recentPreds = ((data || []) as Record<string, unknown>[]).map(p => ({
+  1417→            predictedDozens: p.predicted_dozens as string,
+  1418→            wasWin: p.was_win as boolean | null,
+  1419→            confidence: p.confidence as number,
+  1420→            patternType: p.pattern_type as string,
+  1421→          }));
+  1422→        } catch { /* ignore */ }
+  1423→
+  1424→        const predictionsForAnalysis = recentPreds.map(p => ({
+  1425→          predictedDozens: JSON.parse(p.predictedDozens),
+  1426→          wasWin: p.wasWin,
+  1427→          confidence: p.confidence,
+  1428→          patternType: p.patternType,
+  1429→          actualDozen: p.wasWin ? JSON.parse(p.predictedDozens)[0] : 0,
+  1430→        }));
+  1431→
+  1432→        const analysis = await analyzeMissesWithXGBoost(xgboostUrl, allSpins, predictionsForAnalysis);
+  1433→
+  1434→        return NextResponse.json({
+  1435→          success: !!analysis,
+  1436→          analysis,
+  1437→        });
+  1438→      }
+  1439→
+  1440→      case 'runSimulation': {
+  1441→        // Run 10,000 spin simulation with A/B testing
+  1442→        const { SimulationEngine } = await import('@/lib/roulette/adaptive-learner');
+  1443→        const numSpins = body.numSpins || 10000;
+  1444→        const results = SimulationEngine.runSimulation(numSpins);
+  1445→        return NextResponse.json({
+  1446→          success: true,
+  1447→          learningOn: results.learningOn,
+  1448→          learningOff: results.learningOff,
+  1449→        });
+  1450→      }
+  1451→
+  1452→      case 'getAdaptiveMetrics': {
+  1453→        const engine = await getOrCreateEngine(sessionId);
+  1454→        const metrics = engine.getAdaptiveLearnerMetrics();
+  1455→        const adjustment = engine.getLastLearningAdjustment();
+  1456→        return NextResponse.json({
+  1457→          success: true,
+  1458→          metrics,
+  1459→          lastAdjustment: adjustment,
+  1460→        });
+  1461→      }
+  1462→
+  1463→      default:
+  1464→        return NextResponse.json({ error: 'Invalid action.' }, { status: 400 });
+  1465→    }
+  1466→  } catch (error) {
+  1467→    console.error('Roulette API error:', error);
+  1468→    const errorMessage = error instanceof Error ? error.message : String(error);
+  1469→    return NextResponse.json({
+  1470→      error: 'Internal server error.',
+  1471→      details: errorMessage,
+  1472→      hint: 'Ensure NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY are set in .env, and the Supabase schema has been applied.',
+  1473→    }, { status: 500 });
+  1474→  }
+  1475→}
+  1476→
+  1477→/** Determine the type of miss */
+  1478→function determineMissType(
+  1479→  vr: { confidence: number; predictedDozens: number[]; patternType: string },
+  1480→  context: { entropy: number; streakStatus: string }
+  1481→): string {
+  1482→  if (vr.confidence > 0.7) return 'overconfident';
+  1483→  if (context.entropy > 1.4) return 'noise';
+  1484→  if (context.streakStatus === 'hot') return 'streak-break';
+  1485→  if (vr.predictedDozens.length === 2) return 'wrong-dozen';
+  1486→  return 'wrong-dozen';
+  1487→}
+  1488→
+  1489→/** Compute severity of a miss (0.0 - 1.0) */
+  1490→function computeMissSeverity(confidence: number): number {
+  1491→  return Math.min(1.0, confidence * 1.2);
+  1492→}
+  1493→
+  1494→export async function GET() {
+  1495→  let persistentStats = {
+  1496→    totalSpins: 0, totalPredictions: 0, totalWins: 0, totalMisses: 0,
+  1497→    globalWinRate: 0, totalPatternsLearned: 0, totalMissPatterns: 0,
+  1498→    bestSystem: 'combined', recentWinRate: 0,
+  1499→  };
+  1500→  try {
+  1501→    persistentStats = await dbService.getPersistentStats();
+  1502→  } catch { /* DB may not be accessible */ }
+  1503→
+  1504→  let xgboostUrl: string | null = null;
+  1505→  try {
+  1506→    xgboostUrl = await getXGBoostServerUrl();
+  1507→  } catch { /* ignore */ }
+  1508→
+  1509→  let xgboostEnabled = false;
+  1510→  try {
+  1511→    xgboostEnabled = await isXGBoostEnabled();
+  1512→  } catch { /* ignore */ }
+  1513→
+  1514→  let xgboostStatus = null;
+  1515→  if (xgboostUrl) {
+  1516→    try {
+  1517→      xgboostStatus = await getXGBoostStatus(xgboostUrl);
+  1518→    } catch { /* ignore */ }
+  1519→  }
+  1520→
+  1521→  let dbHealth: { dbAccessible: boolean; totalSpins: number } | null = null;
+  1522→  try {
+  1523→    const totalSpins = await dbService.getTotalSpinCount();
+  1524→    dbHealth = { dbAccessible: true, totalSpins };
+  1525→  } catch {
+  1526→    dbHealth = { dbAccessible: false, totalSpins: 0 };
+  1527→  }
+  1528→
+  1529→  return NextResponse.json({
+  1530→    status: 'ok',
+  1531→    dbHealth,
+  1532→    persistentStats,
+  1533→    xgboostEnabled,
+  1534→    xgboostStatus,
+  1535→    cacheStatus: getCacheStatus(),
+  1536→  });
+  1537→}
+  1538→

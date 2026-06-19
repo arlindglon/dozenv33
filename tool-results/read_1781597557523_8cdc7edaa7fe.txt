@@ -1,0 +1,823 @@
+     1→// =============================================================================
+     2→// ExclusionLearner — Smart Number Exclusion Learning System v2.0
+     3→// =============================================================================
+     4→// This module learns from past exclusion MISTAKES to prevent them in the future.
+     5→//
+     6→// Core Insight: When an excluded number hits, it's a FAILURE. We need to:
+     7→// 1. Remember which numbers we wrongly excluded
+     8→// 2. Learn the CONTEXT in which we excluded them (what was the pattern?)
+     9→// 3. Never make the same mistake again in a similar context
+    10→// 4. Build a "do-not-exclude" blacklist that grows smarter over time
+    11→//
+    12→// Architecture:
+    13→// - Per-number danger tracking: each number has a "danger score" (how risky to exclude)
+    14→// - Context-aware blacklist: same number may be safe to exclude in one context, dangerous in another
+    15→// - Wheel neighbor learning: when a number hits after being excluded, its wheel neighbors get protected too
+    16→// - Progressive protection: numbers that hit after exclusion get increasing protection
+    17→// - Exclusion audit: after each spin, check how close excluded numbers came to hitting
+    18→// =============================================================================
+    19→
+    20→import { getDozen } from './types';
+    21→
+    22→// =============================================================================
+    23→// Types
+    24→// =============================================================================
+    25→
+    26→export interface NumberDangerProfile {
+    27→  /** The roulette number */
+    28→  number: number;
+    29→  /** How many times this number was excluded and then HIT (danger!) */
+    30→  excludedHitCount: number;
+    31→  /** How many times this number was excluded and didn't hit (safe) */
+    32→  excludedSafeCount: number;
+    33→  /** Danger score: 0.0 = perfectly safe to exclude, 1.0 = NEVER exclude */
+    34→  dangerScore: number;
+    35→  /** Last time this number was excluded and hit (spin index) */
+    36→  lastDangerousExclusion: number;
+    37→  /** EMA of danger score (smoothed) */
+    38→  emaDanger: number;
+    39→  /** Wheel neighbors that are also protected when this number is protected */
+    40→  wheelNeighbors: number[];
+    41→}
+    42→
+    43→export interface ExclusionContext {
+    44→  /** The dozens predicted for this bet */
+    45→  predictedDozens: number[];
+    46→  /** The last 3 numbers that appeared */
+    47→  lastNumbers: number[];
+    48→  /** Gap for each dozen */
+    49→  dozenGaps: Record<number, number>;
+    50→  /** Current entropy level */
+    51→  entropyLevel: 'low' | 'medium' | 'high';
+    52→  /** Consecutive miss count */
+    53→  consecutiveMisses: number;
+    54→  /** Confidence of the prediction */
+    55→  confidence: number;
+    56→}
+    57→
+    58→export interface ExclusionRule {
+    59→  /** Context pattern that triggers this rule */
+    60→  contextPattern: string;
+    61→  /** Numbers to NEVER exclude in this context */
+    62→  protectedNumbers: number[];
+    63→  /** How many times this rule has been activated */
+    64→  activations: number;
+    65→  /** How many times activation prevented a wrong exclusion */
+    66→  saves: number;
+    67→  /** Confidence in this rule (0.0 - 1.0) */
+    68→  confidence: number;
+    69→  /** When this rule was created */
+    70→  createdAt: number;
+    71→}
+    72→
+    73→export interface ExclusionLearnerState {
+    74→  numberProfiles: Record<number, NumberDangerProfile>;
+    75→  exclusionRules: ExclusionRule[];
+    76→  totalExclusions: number;
+    77→  totalHits: number;
+    78→  totalSaves: number;
+    79→  recentHitRate: number;
+    80→}
+    81→
+    82→// =============================================================================
+    83→// Roulette Wheel Physical Order
+    84→// =============================================================================
+    85→
+    86→/** Physical order of numbers on a European roulette wheel */
+    87→const WHEEL_ORDER = [
+    88→  0, 32, 15, 19, 4, 21, 2, 25, 17, 34, 6, 27, 13, 36,
+    89→  11, 30, 8, 23, 10, 5, 24, 16, 33, 1, 20, 14, 31, 9,
+    90→  22, 18, 29, 7, 28, 12, 35, 3, 26
+    91→];
+    92→
+    93→/** Map from number to its index on the wheel */
+    94→const WHEEL_INDEX = new Map<number, number>();
+    95→WHEEL_ORDER.forEach((n, i) => WHEEL_INDEX.set(n, i));
+    96→
+    97→/** Get wheel neighbors of a number (how many positions to each side) */
+    98→function getWheelNeighbors(num: number, spread: number = 2): number[] {
+    99→  const idx = WHEEL_INDEX.get(num);
+   100→  if (idx === undefined) return [];
+   101→  const neighbors: number[] = [];
+   102→  for (let offset = -spread; offset <= spread; offset++) {
+   103→    if (offset === 0) continue;
+   104→    const neighborIdx = (idx + offset + WHEEL_ORDER.length) % WHEEL_ORDER.length;
+   105→    neighbors.push(WHEEL_ORDER[neighborIdx]);
+   106→  }
+   107→  return neighbors;
+   108→}
+   109→
+   110→/** Get all numbers in a dozen */
+   111→function getDozenNumbers(dozen: number): number[] {
+   112→  if (dozen === 1) return [1,2,3,4,5,6,7,8,9,10,11,12];
+   113→  if (dozen === 2) return [13,14,15,16,17,18,19,20,21,22,23,24];
+   114→  if (dozen === 3) return [25,26,27,28,29,30,31,32,33,34,35,36];
+   115→  return [];
+   116→}
+   117→
+   118→// =============================================================================
+   119→// ExclusionLearner Class
+   120→// =============================================================================
+   121→
+   122→export class ExclusionLearner {
+   123→  // ---- Per-number danger profiles ----
+   124→  private numberProfiles: Map<number, NumberDangerProfile> = new Map();
+   125→
+   126→  // ---- Context-aware exclusion rules ----
+   127→  private exclusionRules: ExclusionRule[] = [];
+   128→
+   129→  // ---- Global tracking ----
+   130→  private totalExclusions: number = 0;
+   131→  private totalHits: number = 0;
+   132→  private totalSaves: number = 0;
+   133→  private spinCount: number = 0;
+   134→
+   135→  // ---- Recent exclusion hit rate tracking ----
+   136→  private recentExclusionResults: boolean[] = []; // true = excluded number hit (BAD)
+   137→  private readonly maxRecentResults = 50;
+   138→
+   139→  // ---- Number-level Markov tracking (which number follows which) ----
+   140→  private numberTransitions: Map<number, Map<number, number>> = new Map(); // prevNum → (nextNum → count)
+   141→  private numberTransitionTotal: Map<number, number> = new Map(); // prevNum → total transitions
+   142→
+   143→  // ---- "Hot number" tracking (numbers that appear frequently) ----
+   144→  private recentNumberFreq: Map<number, number> = new Map();
+   145→  private readonly freqWindow = 20;
+   146→
+   147→  // ---- Protection decay rate ----
+   148→  private readonly dangerDecayRate = 0.95; // Danger decays by 5% per 10 spins
+   149→  private readonly dangerBoostOnHit = 0.35; // Boost danger by 35% when excluded number hits
+   150→  private readonly dangerReduceOnSafe = 0.05; // Reduce danger by 5% when safely excluded
+   151→  private readonly neighborProtectSpread = 3; // Protect this many wheel neighbors
+   152→  private readonly neighborProtectFraction = 0.15; // Fraction of danger score to propagate to neighbors
+   153→
+   154→  // ---- Adaptive exclusion count parameters ----
+   155→  private readonly minExclusions = 2; // Never exclude fewer than this
+   156→  private readonly maxExclusions = 6; // Never exclude more than this
+   157→  private readonly defaultExclusions = 5; // Default exclusion count (reduced from 6)
+   158→
+   159→  constructor() {
+   160→    // Initialize profiles for all 37 numbers
+   161→    for (let n = 0; n <= 36; n++) {
+   162→      this.numberProfiles.set(n, {
+   163→        number: n,
+   164→        excludedHitCount: 0,
+   165→        excludedSafeCount: 0,
+   166→        dangerScore: 0.0,
+   167→        lastDangerousExclusion: -1,
+   168→        emaDanger: 0.0,
+   169→        wheelNeighbors: getWheelNeighbors(n, this.neighborProtectSpread),
+   170→      });
+   171→    }
+   172→  }
+   173→
+   174→  // ===========================================================================
+   175→  // MAIN API: recordExclusionResult — called after every spin
+   176→  // ===========================================================================
+   177→
+   178→  /**
+   179→   * Record the outcome of an exclusion. If an excluded number hit, learn from it.
+   180→   * If all excluded numbers were safe, also learn from that.
+   181→   *
+   182→   * @param excludedNumbers - The numbers that were excluded from the bet
+   183→   * @param actualNumber - The number that actually hit
+   184→   * @param context - The context in which the exclusion was made
+   185→   */
+   186→  recordExclusionResult(
+   187→    excludedNumbers: number[],
+   188→    actualNumber: number,
+   189→    context: ExclusionContext
+   190→  ): void {
+   191→    this.spinCount++;
+   192→    this.totalExclusions++;
+   193→
+   194→    // Update number-level Markov transitions
+   195→    this.updateNumberMarkov(context.lastNumbers, actualNumber);
+   196→
+   197→    // Update recent number frequency
+   198→    this.updateRecentFrequency(actualNumber);
+   199→
+   200→    // Check if any excluded number hit
+   201→    const hitExcluded = excludedNumbers.includes(actualNumber);
+   202→
+   203→    if (hitExcluded) {
+   204→      this.totalHits++;
+   205→      this.recentExclusionResults.push(true);
+   206→
+   207→      // CRITICAL: An excluded number hit! This is a MISTAKE. Learn from it.
+   208→      this.learnFromExclusionHit(actualNumber, excludedNumbers, context);
+   209→    } else {
+   210→      this.recentExclusionResults.push(false);
+   211→
+   212→      // Good: excluded numbers were all safe. Mildly reduce their danger.
+   213→      this.learnFromSafeExclusion(excludedNumbers, actualNumber);
+   214→    }
+   215→
+   216→    if (this.recentExclusionResults.length > this.maxRecentResults) {
+   217→      this.recentExclusionResults.shift();
+   218→    }
+   219→
+   220→    // Periodic maintenance
+   221→    if (this.spinCount % 10 === 0) {
+   222→      this.applyDangerDecay();
+   223→    }
+   224→    if (this.spinCount % 50 === 0) {
+   225→      this.pruneWeakRules();
+   226→    }
+   227→  }
+   228→
+   229→  // ===========================================================================
+   230→  // MAIN API: getProtectedNumbers — numbers that should NOT be excluded
+   231→  // ===========================================================================
+   232→
+   233→  /**
+   234→   * Get a set of numbers that MUST NOT be excluded, based on learned patterns.
+   235→   * These are numbers with high danger scores or protected by active rules.
+   236→   *
+   237→   * @param context - The current prediction context
+   238→   * @returns Set of numbers that should be protected from exclusion
+   239→   */
+   240→  getProtectedNumbers(context: ExclusionContext): Set<number> {
+   241→    const protected_set = new Set<number>();
+   242→
+   243→    // 1. Protect numbers with high danger scores
+   244→    for (const [num, profile] of this.numberProfiles.entries()) {
+   245→      if (profile.dangerScore >= 0.5 || profile.emaDanger >= 0.4) {
+   246→        if (context.predictedDozens.includes(getDozen(num))) {
+   247→          protected_set.add(num);
+   248→        }
+   249→      }
+   250→    }
+   251→
+   252→    // 2. Apply context-aware exclusion rules
+   253→    const contextKey = this.hashContext(context);
+   254→    for (const rule of this.exclusionRules) {
+   255→      if (contextKey.includes(rule.contextPattern) && rule.confidence >= 0.3) {
+   256→        for (const num of rule.protectedNumbers) {
+   257→          if (context.predictedDozens.includes(getDozen(num))) {
+   258→            protected_set.add(num);
+   259→            rule.activations++;
+   260→          }
+   261→        }
+   262→      }
+   263→    }
+   264→
+   265→    // 3. Protect numbers with high Markov transition probability from recent numbers
+   266→    if (context.lastNumbers.length > 0) {
+   267→      const lastNum = context.lastNumbers[context.lastNumbers.length - 1];
+   268→      const transitions = this.numberTransitions.get(lastNum);
+   269→      if (transitions) {
+   270→        const total = this.numberTransitionTotal.get(lastNum) || 0;
+   271→        if (total >= 5) {
+   272→          for (const [nextNum, count] of transitions.entries()) {
+   273→            const probability = count / total;
+   274→            if (probability > 0.05 && context.predictedDozens.includes(getDozen(nextNum))) {
+   275→              // This number has >5% chance of following the last number → protect it
+   276→              protected_set.add(nextNum);
+   277→            }
+   278→          }
+   279→        }
+   280→      }
+   281→    }
+   282→
+   283→    // 4. Protect "hot" numbers (frequently appearing in recent spins)
+   284→    for (const [num, freq] of this.recentNumberFreq.entries()) {
+   285→      const expectedFreq = this.freqWindow / 37;
+   286→      if (freq > expectedFreq * 2 && context.predictedDozens.includes(getDozen(num))) {
+   287→        // This number appears 2x more than expected → protect it
+   288→        protected_set.add(num);
+   289→      }
+   290→    }
+   291→
+   292→    // 5. Protect wheel neighbors of the last 2 numbers
+   293→    if (context.lastNumbers.length >= 1) {
+   294→      const lastNum = context.lastNumbers[context.lastNumbers.length - 1];
+   295→      for (const neighbor of getWheelNeighbors(lastNum, this.neighborProtectSpread)) {
+   296→        if (context.predictedDozens.includes(getDozen(neighbor))) {
+   297→          protected_set.add(neighbor);
+   298→        }
+   299→      }
+   300→    }
+   301→    if (context.lastNumbers.length >= 2) {
+   302→      const secondLast = context.lastNumbers[context.lastNumbers.length - 2];
+   303→      for (const neighbor of getWheelNeighbors(secondLast, 2)) {
+   304→        if (context.predictedDozens.includes(getDozen(neighbor))) {
+   305→          protected_set.add(neighbor);
+   306→        }
+   307→      }
+   308→    }
+   309→
+   310→    return protected_set;
+   311→  }
+   312→
+   313→  // ===========================================================================
+   314→  // MAIN API: getAdaptiveExclusionCount — how many numbers to exclude
+   315→  // ===========================================================================
+   316→
+   317→  /**
+   318→   * Calculate the optimal number of numbers to exclude based on current conditions.
+   319→   * When the system is struggling (high exclusion hit rate, losing streaks),
+   320→   * it excludes FEWER numbers to reduce risk.
+   321→   * When the system is confident, it can exclude MORE for higher profit.
+   322→   */
+   323→  getAdaptiveExclusionCount(context: ExclusionContext): number {
+   324→    // Base count
+   325→    let count = this.defaultExclusions;
+   326→
+   327→    // Factor 1: Recent exclusion hit rate
+   328→    const recentHitRate = this.getRecentExclusionHitRate();
+   329→    if (recentHitRate > 0.3) {
+   330→      // More than 30% of recent exclusions hit → very dangerous → exclude fewer
+   331→      count = Math.max(this.minExclusions, count - 3);
+   332→    } else if (recentHitRate > 0.2) {
+   333→      count = Math.max(this.minExclusions, count - 2);
+   334→    } else if (recentHitRate > 0.1) {
+   335→      count = Math.max(this.minExclusions, count - 1);
+   336→    } else if (recentHitRate < 0.05) {
+   337→      // Very low hit rate → system is accurate → can be more aggressive
+   338→      count = Math.min(this.maxExclusions, count + 1);
+   339→    }
+   340→
+   341→    // Factor 2: Consecutive misses
+   342→    if (context.consecutiveMisses >= 3) {
+   343→      count = Math.max(this.minExclusions, count - 2);
+   344→    } else if (context.consecutiveMisses >= 2) {
+   345→      count = Math.max(this.minExclusions, count - 1);
+   346→    }
+   347→
+   348→    // Factor 3: Confidence
+   349→    if (context.confidence < 0.4) {
+   350→      count = Math.max(this.minExclusions, count - 2);
+   351→    } else if (context.confidence < 0.5) {
+   352→      count = Math.max(this.minExclusions, count - 1);
+   353→    }
+   354→
+   355→    // Factor 4: Entropy (high entropy = random = harder to predict = be conservative)
+   356→    if (context.entropyLevel === 'high') {
+   357→      count = Math.max(this.minExclusions, count - 2);
+   358→    } else if (context.entropyLevel === 'medium') {
+   359→      count = Math.max(this.minExclusions, count - 1);
+   360→    }
+   361→
+   362→    return Math.max(this.minExclusions, Math.min(this.maxExclusions, count));
+   363→  }
+   364→
+   365→  // ===========================================================================
+   366→  // MAIN API: scoreNumberDanger — how dangerous is it to exclude this number?
+   367→  // ===========================================================================
+   368→
+   369→  /**
+   370→   * Score a number for exclusion DANGER (not satisfaction).
+   371→   * Higher danger = more risky to exclude = should KEEP this number.
+   372→   * Lower danger = safer to exclude.
+   373→   *
+   374→   * This replaces the old "satisfaction score" approach with a much more
+   375→   * sophisticated analysis that considers:
+   376→   * - Historical danger profile
+   377→   * - Number-level Markov transitions
+   378→   * - Wheel neighbor proximity
+   379→   * - Frequency analysis
+   380→   * - Dozen-level due-ness
+   381→   * - Context-specific rules
+   382→   */
+   383→  scoreNumberDanger(
+   384→    num: number,
+   385→    context: ExclusionContext,
+   386→    additionalSignals?: {
+   387→      dozenDueScore?: number;
+   388→      dozenGap?: number;
+   389→      numberGap?: number;
+   390→      numberFreq20?: number;
+   391→      numberFreq5?: number;
+   392→      appearedLast3?: boolean;
+   393→      dozenBayesianProb?: number;
+   394→    }
+   395→  ): number {
+   396→    const profile = this.numberProfiles.get(num);
+   397→    const baseDanger = profile ? profile.emaDanger : 0;
+   398→
+   399→    let danger = baseDanger * 0.30; // 30% weight from learned danger
+   400→
+   401→    // Signal 1: Number-level Markov transition probability
+   402→    if (context.lastNumbers.length > 0) {
+   403→      const lastNum = context.lastNumbers[context.lastNumbers.length - 1];
+   404→      const transitions = this.numberTransitions.get(lastNum);
+   405→      const total = this.numberTransitionTotal.get(lastNum) || 0;
+   406→      if (transitions && total >= 3) {
+   407→        const count = transitions.get(num) || 0;
+   408→        const probability = count / total;
+   409→        // Higher transition probability → more dangerous to exclude
+   410→        danger += Math.min(probability * 3, 1.0) * 0.20; // 20% weight
+   411→      }
+   412→    }
+   413→
+   414→    // Signal 2: Second-order Markov (2nd last → last → this)
+   415→    if (context.lastNumbers.length >= 2) {
+   416→      const secondLast = context.lastNumbers[context.lastNumbers.length - 2];
+   417→      const lastNum = context.lastNumbers[context.lastNumbers.length - 1];
+   418→      // Simple approximation: check if secondLast → num has high probability
+   419→      const transitions = this.numberTransitions.get(secondLast);
+   420→      const total = this.numberTransitionTotal.get(secondLast) || 0;
+   421→      if (transitions && total >= 3) {
+   422→        const count = transitions.get(num) || 0;
+   423→        const probability = count / total;
+   424→        danger += Math.min(probability * 2, 1.0) * 0.10; // 10% weight
+   425→      }
+   426→    }
+   427→
+   428→    // Signal 3: Wheel neighbor proximity to recent numbers
+   429→    if (context.lastNumbers.length > 0) {
+   430→      const lastNum = context.lastNumbers[context.lastNumbers.length - 1];
+   431→      const neighbors = getWheelNeighbors(lastNum, 5);
+   432→      const neighborIdx = neighbors.indexOf(num);
+   433→      if (neighborIdx >= 0) {
+   434→        // Closer to the last number on the wheel = higher danger
+   435→        const closeness = 1 - (neighborIdx / neighbors.length);
+   436→        danger += closeness * 0.15; // 15% weight
+   437→      }
+   438→    }
+   439→
+   440→    // Signal 4: Recent frequency (hot numbers are dangerous to exclude)
+   441→    const recentFreq = this.recentNumberFreq.get(num) || 0;
+   442→    const expectedFreq = this.freqWindow / 37;
+   443→    const freqRatio = recentFreq / Math.max(expectedFreq, 0.01);
+   444→    if (freqRatio > 1.5) {
+   445→      danger += Math.min((freqRatio - 1.5) * 0.3, 0.5) * 0.10; // 10% weight
+   446→    }
+   447→
+   448→    // Signal 5: Number gap (due numbers are dangerous to exclude)
+   449→    if (additionalSignals) {
+   450→      const numGap = additionalSignals.numberGap ?? 0;
+   451→      if (numGap > 15) {
+   452→        // Very overdue → dangerous to exclude
+   453→        danger += 0.15; // 15% weight
+   454→      } else if (numGap > 8) {
+   455→        danger += 0.08;
+   456→      }
+   457→    }
+   458→
+   459→    // Signal 6: Dozen-level due-ness (inverted - if dozen is due, its numbers are dangerous to exclude)
+   460→    if (additionalSignals) {
+   461→      const dueScore = additionalSignals.dozenDueScore ?? 0;
+   462→      if (dueScore > 5) {
+   463→        danger += 0.10; // Due dozen → dangerous to exclude its numbers
+   464→      } else if (dueScore > 2) {
+   465→        danger += 0.05;
+   466→      }
+   467→
+   468→      const dGap = additionalSignals.dozenGap ?? 0;
+   469→      if (dGap > 8) {
+   470→        danger += 0.08;
+   471→      }
+   472→
+   473→      // Bayesian probability (high = dangerous to exclude)
+   474→      const bayesProb = additionalSignals.dozenBayesianProb ?? 0.33;
+   475→      if (bayesProb > 0.4) {
+   476→        danger += (bayesProb - 0.33) * 0.15;
+   477→      }
+   478→    }
+   479→
+   480→    // Signal 7: Appeared in last 3 spins (repeat bias - numbers sometimes cluster)
+   481→    if (additionalSignals?.appearedLast3) {
+   482→      // Counterintuitive: numbers that just appeared are MORE likely to appear again
+   483→      // due to dealer signature / bias. Don't exclude them.
+   484→      danger += 0.08;
+   485→    }
+   486→
+   487→    // Signal 8: Very recent frequency (appeared in last 5)
+   488→    if (additionalSignals) {
+   489→      const freq5 = additionalSignals.numberFreq5 ?? 0;
+   490→      if (freq5 > 0) {
+   491→        danger += freq5 * 0.05;
+   492→      }
+   493→    }
+   494→
+   495→    return Math.min(danger, 1.0);
+   496→  }
+   497→
+   498→  // ===========================================================================
+   499→  // Learning Methods
+   500→  // ===========================================================================
+   501→
+   502→  /**
+   503→   * Learn from an exclusion HIT — an excluded number actually appeared.
+   504→   * This is the most important learning signal.
+   505→   */
+   506→  private learnFromExclusionHit(
+   507→    hitNumber: number,
+   508→    excludedNumbers: number[],
+   509→    context: ExclusionContext
+   510→  ): void {
+   511→    // 1. Boost danger score for the hit number
+   512→    const profile = this.getOrCreateProfile(hitNumber);
+   513→    profile.excludedHitCount++;
+   514→    profile.dangerScore = Math.min(1.0, profile.dangerScore + this.dangerBoostOnHit);
+   515→    profile.emaDanger = 0.7 * profile.dangerScore + 0.3 * profile.emaDanger;
+   516→    profile.lastDangerousExclusion = this.spinCount;
+   517→
+   518→    // 2. Propagate danger to wheel neighbors
+   519→    for (const neighbor of profile.wheelNeighbors) {
+   520→      const neighborProfile = this.getOrCreateProfile(neighbor);
+   521→      neighborProfile.dangerScore = Math.min(
+   522→        1.0,
+   523→        neighborProfile.dangerScore + this.dangerBoostOnHit * this.neighborProtectFraction
+   524→      );
+   525→      neighborProfile.emaDanger = 0.7 * neighborProfile.dangerScore + 0.3 * neighborProfile.emaDanger;
+   526→    }
+   527→
+   528→    // 3. Propagate danger to same-dozen neighbors
+   529→    const hitDozen = getDozen(hitNumber);
+   530→    if (hitDozen > 0) {
+   531→      for (const n of getDozenNumbers(hitDozen)) {
+   532→        if (n !== hitNumber) {
+   533→          const dProfile = this.getOrCreateProfile(n);
+   534→          dProfile.dangerScore = Math.min(1.0, dProfile.dangerScore + this.dangerBoostOnHit * 0.05);
+   535→          dProfile.emaDanger = 0.7 * dProfile.dangerScore + 0.3 * dProfile.emaDanger;
+   536→        }
+   537→      }
+   538→    }
+   539→
+   540→    // 4. Create an exclusion rule for this context
+   541→    const contextKey = this.hashContext(context);
+   542→    const existingRule = this.exclusionRules.find(r => r.contextPattern === contextKey);
+   543→    if (existingRule) {
+   544→      if (!existingRule.protectedNumbers.includes(hitNumber)) {
+   545→        existingRule.protectedNumbers.push(hitNumber);
+   546→      }
+   547→      existingRule.confidence = Math.min(1.0, existingRule.confidence + 0.2);
+   548→    } else {
+   549→      this.exclusionRules.push({
+   550→        contextPattern: contextKey,
+   551→        protectedNumbers: [hitNumber, ...profile.wheelNeighbors.filter(n => context.predictedDozens.includes(getDozen(n)))],
+   552→        activations: 0,
+   553→        saves: 0,
+   554→        confidence: 0.5,
+   555→        createdAt: this.spinCount,
+   556→      });
+   557→    }
+   558→
+   559→    // 5. Slightly boost danger for ALL excluded numbers in this round
+   560→    // (if the algorithm excluded wrong numbers once, it might do it again)
+   561→    for (const num of excludedNumbers) {
+   562→      if (num !== hitNumber) {
+   563→        const eProfile = this.getOrCreateProfile(num);
+   564→        eProfile.dangerScore = Math.min(1.0, eProfile.dangerScore + 0.05);
+   565→        eProfile.emaDanger = 0.7 * eProfile.dangerScore + 0.3 * eProfile.emaDanger;
+   566→      }
+   567→    }
+   568→  }
+   569→
+   570→  /**
+   571→   * Learn from a safe exclusion — no excluded number hit.
+   572→   * Mildly reduce danger scores for the excluded numbers.
+   573→   */
+   574→  private learnFromSafeExclusion(
+   575→    excludedNumbers: number[],
+   576→    _actualNumber: number
+   577→  ): void {
+   578→    this.totalSaves++;
+   579→    for (const num of excludedNumbers) {
+   580→      const profile = this.getOrCreateProfile(num);
+   581→      profile.excludedSafeCount++;
+   582→      profile.dangerScore = Math.max(0, profile.dangerScore - this.dangerReduceOnSafe);
+   583→      profile.emaDanger = 0.7 * profile.dangerScore + 0.3 * profile.emaDanger;
+   584→    }
+   585→
+   586→    // Update rule saves
+   587→    for (const rule of this.exclusionRules) {
+   588→      // If this rule's protected numbers overlap with excluded numbers, it didn't save us
+   589→      // If it doesn't overlap, it means the rule correctly identified safe-to-exclude numbers
+   590→      const overlap = rule.protectedNumbers.some(n => excludedNumbers.includes(n));
+   591→      if (!overlap) {
+   592→        rule.saves++;
+   593→      }
+   594→    }
+   595→  }
+   596→
+   597→  // ===========================================================================
+   598→  // Number-level Markov Chain
+   599→  // ===========================================================================
+   600→
+   601→  private updateNumberMarkov(lastNumbers: number[], actualNumber: number): void {
+   602→    if (lastNumbers.length === 0) return;
+   603→
+   604→    // 1st order: last number → actual number
+   605→    const lastNum = lastNumbers[lastNumbers.length - 1];
+   606→    if (lastNum > 0 && actualNumber > 0) {
+   607→      if (!this.numberTransitions.has(lastNum)) {
+   608→        this.numberTransitions.set(lastNum, new Map());
+   609→      }
+   610→      const transitions = this.numberTransitions.get(lastNum)!;
+   611→      transitions.set(actualNumber, (transitions.get(actualNumber) || 0) + 1);
+   612→      this.numberTransitionTotal.set(lastNum, (this.numberTransitionTotal.get(lastNum) || 0) + 1);
+   613→    }
+   614→  }
+   615→
+   616→  // ===========================================================================
+   617→  // Recent Frequency Tracking
+   618→  // ===========================================================================
+   619→
+   620→  private updateRecentFrequency(actualNumber: number): void {
+   621→    this.recentNumberFreq.set(actualNumber, (this.recentNumberFreq.get(actualNumber) || 0) + 1);
+   622→
+   623→    // Decay all frequencies to maintain recency
+   624→    if (this.spinCount % this.freqWindow === 0) {
+   625→      for (const [num, freq] of this.recentNumberFreq.entries()) {
+   626→        const decayed = freq * 0.9;
+   627→        if (decayed < 0.1) {
+   628→          this.recentNumberFreq.delete(num);
+   629→        } else {
+   630→          this.recentNumberFreq.set(num, decayed);
+   631→        }
+   632→      }
+   633→    }
+   634→  }
+   635→
+   636→  // ===========================================================================
+   637→  // Maintenance Methods
+   638→  // ===========================================================================
+   639→
+   640→  /** Apply decay to danger scores so old mistakes fade over time */
+   641→  private applyDangerDecay(): void {
+   642→    for (const profile of this.numberProfiles.values()) {
+   643→      // Only decay if the danger isn't from a very recent hit
+   644→      const age = this.spinCount - profile.lastDangerousExclusion;
+   645→      if (age > 20) { // Don't decay very recent dangers
+   646→        profile.dangerScore *= this.dangerDecayRate;
+   647→        profile.emaDanger *= this.dangerDecayRate;
+   648→      }
+   649→    }
+   650→  }
+   651→
+   652→  /** Remove weak exclusion rules that haven't been useful */
+   653→  private pruneWeakRules(): void {
+   654→    const maxRules = 50;
+   655→    this.exclusionRules = this.exclusionRules.filter(rule => {
+   656→      // Keep rules that have been activated and are confident
+   657→      if (rule.confidence < 0.1) return false;
+   658→      if (rule.activations === 0 && this.spinCount - rule.createdAt > 100) return false;
+   659→      return true;
+   660→    });
+   661→
+   662→    // If too many rules, keep the most confident ones
+   663→    if (this.exclusionRules.length > maxRules) {
+   664→      this.exclusionRules.sort((a, b) => b.confidence - a.confidence);
+   665→      this.exclusionRules = this.exclusionRules.slice(0, maxRules);
+   666→    }
+   667→  }
+   668→
+   669→  // ===========================================================================
+   670→  // Utility Methods
+   671→  // ===========================================================================
+   672→
+   673→  private getOrCreateProfile(num: number): NumberDangerProfile {
+   674→    let profile = this.numberProfiles.get(num);
+   675→    if (!profile) {
+   676→      profile = {
+   677→        number: num,
+   678→        excludedHitCount: 0,
+   679→        excludedSafeCount: 0,
+   680→        dangerScore: 0.0,
+   681→        lastDangerousExclusion: -1,
+   682→        emaDanger: 0.0,
+   683→        wheelNeighbors: getWheelNeighbors(num, this.neighborProtectSpread),
+   684→      };
+   685→      this.numberProfiles.set(num, profile);
+   686→    }
+   687→    return profile;
+   688→  }
+   689→
+   690→  private hashContext(context: ExclusionContext): string {
+   691→    const lastNums = context.lastNumbers.slice(-2).join(',');
+   692→    return `d${context.predictedDozens.join(',')}_l${lastNums}_e${context.entropyLevel}`;
+   693→  }
+   694→
+   695→  /** Get the recent exclusion hit rate (0.0 - 1.0) */
+   696→  getRecentExclusionHitRate(): number {
+   697→    if (this.recentExclusionResults.length === 0) return 0;
+   698→    const hits = this.recentExclusionResults.filter(r => r).length;
+   699→    return hits / this.recentExclusionResults.length;
+   700→  }
+   701→
+   702→  /** Get metrics for diagnostics */
+   703→  getMetrics(): {
+   704→    totalExclusions: number;
+   705→    totalHits: number;
+   706→    totalSaves: number;
+   707→    recentHitRate: number;
+   708→    activeRules: number;
+   709→    highDangerNumbers: number[];
+   710→    averageDanger: number;
+   711→  } {
+   712→    const highDanger: number[] = [];
+   713→    let totalDanger = 0;
+   714→    for (const [num, profile] of this.numberProfiles.entries()) {
+   715→      totalDanger += profile.dangerScore;
+   716→      if (profile.dangerScore >= 0.5) {
+   717→        highDanger.push(num);
+   718→      }
+   719→    }
+   720→    return {
+   721→      totalExclusions: this.totalExclusions,
+   722→      totalHits: this.totalHits,
+   723→      totalSaves: this.totalSaves,
+   724→      recentHitRate: this.getRecentExclusionHitRate(),
+   725→      activeRules: this.exclusionRules.length,
+   726→      highDangerNumbers: highDanger,
+   727→      averageDanger: this.numberProfiles.size > 0 ? totalDanger / this.numberProfiles.size : 0,
+   728→    };
+   729→  }
+   730→
+   731→  // ===========================================================================
+   732→  // Serialization
+   733→  // ===========================================================================
+   734→
+   735→  getState(): ExclusionLearnerState {
+   736→    const profiles: Record<number, NumberDangerProfile> = {};
+   737→    for (const [num, profile] of this.numberProfiles.entries()) {
+   738→      profiles[num] = { ...profile, wheelNeighbors: [...profile.wheelNeighbors] };
+   739→    }
+   740→    return {
+   741→      numberProfiles: profiles,
+   742→      exclusionRules: this.exclusionRules.map(r => ({ ...r, protectedNumbers: [...r.protectedNumbers] })),
+   743→      totalExclusions: this.totalExclusions,
+   744→      totalHits: this.totalHits,
+   745→      totalSaves: this.totalSaves,
+   746→      recentHitRate: this.getRecentExclusionHitRate(),
+   747→    };
+   748→  }
+   749→
+   750→  restore(state: ExclusionLearnerState): void {
+   751→    this.numberProfiles.clear();
+   752→    for (const [num, profile] of Object.entries(state.numberProfiles)) {
+   753→      this.numberProfiles.set(Number(num), {
+   754→        ...profile,
+   755→        wheelNeighbors: [...(profile.wheelNeighbors || getWheelNeighbors(Number(num), this.neighborProtectSpread))],
+   756→      });
+   757→    }
+   758→    this.exclusionRules = state.exclusionRules.map(r => ({
+   759→      ...r,
+   760→      protectedNumbers: [...r.protectedNumbers],
+   761→    }));
+   762→    this.totalExclusions = state.totalExclusions;
+   763→    this.totalHits = state.totalHits;
+   764→    this.totalSaves = state.totalSaves;
+   765→  }
+   766→
+   767→  /** Get number transitions map for serialization */
+   768→  getNumberTransitionsState(): Record<string, Record<string, number>> {
+   769→    const result: Record<string, Record<string, number>> = {};
+   770→    for (const [fromNum, transitions] of this.numberTransitions.entries()) {
+   771→      const transObj: Record<string, number> = {};
+   772→      for (const [toNum, count] of transitions.entries()) {
+   773→        transObj[String(toNum)] = count;
+   774→      }
+   775→      result[String(fromNum)] = transObj;
+   776→    }
+   777→    return result;
+   778→  }
+   779→
+   780→  /** Restore number transitions */
+   781→  restoreNumberTransitions(data: Record<string, Record<string, number>>): void {
+   782→    this.numberTransitions.clear();
+   783→    this.numberTransitionTotal.clear();
+   784→    for (const [fromNum, transitions] of Object.entries(data)) {
+   785→      const transMap = new Map<number, number>();
+   786→      let total = 0;
+   787→      for (const [toNum, count] of Object.entries(transitions)) {
+   788→        transMap.set(Number(toNum), count);
+   789→        total += count;
+   790→      }
+   791→      this.numberTransitions.set(Number(fromNum), transMap);
+   792→      this.numberTransitionTotal.set(Number(fromNum), total);
+   793→    }
+   794→  }
+   795→
+   796→  /** Reset all state */
+   797→  reset(): void {
+   798→    this.numberProfiles.clear();
+   799→    this.exclusionRules = [];
+   800→    this.totalExclusions = 0;
+   801→    this.totalHits = 0;
+   802→    this.totalSaves = 0;
+   803→    this.spinCount = 0;
+   804→    this.recentExclusionResults = [];
+   805→    this.numberTransitions.clear();
+   806→    this.numberTransitionTotal.clear();
+   807→    this.recentNumberFreq.clear();
+   808→
+   809→    // Re-initialize profiles
+   810→    for (let n = 0; n <= 36; n++) {
+   811→      this.numberProfiles.set(n, {
+   812→        number: n,
+   813→        excludedHitCount: 0,
+   814→        excludedSafeCount: 0,
+   815→        dangerScore: 0.0,
+   816→        lastDangerousExclusion: -1,
+   817→        emaDanger: 0.0,
+   818→        wheelNeighbors: getWheelNeighbors(n, this.neighborProtectSpread),
+   819→      });
+   820→    }
+   821→  }
+   822→}
+   823→
